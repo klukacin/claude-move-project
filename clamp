@@ -89,6 +89,11 @@ PACK_CONTEXT=()
 PACK_EXTRAS=()
 # Context entries created by unpack (absolute paths), removed on rollback
 UNPACK_CREATED=()
+# Context parent directories created by unpack (outermost first); rollback
+# removes them with rmdir only, after UNPACK_CREATED, never recursively
+UNPACK_CREATED_PARENTS=()
+# Set by check_root_owner: a live project that shares the root encoded name
+ROOT_COMPETITOR=""
 # Counted by restore_archived_context
 CONTEXT_RESTORE_NEW=0
 CONTEXT_RESTORE_KEPT=0
@@ -598,13 +603,20 @@ log_verbose() {
 # directories (e.g. the root first, then a .claude-worktrees path).
 folder_cwds() {
     local folder="$1"
-    local f
+    local f files=()
     for f in "$folder"/*.jsonl; do
-        if [[ ! -f "$f" ]]; then
-            continue
+        if [[ -f "$f" ]]; then
+            files+=("$f")
         fi
-        json_field_values cwd < "$f"
-    done | from_history_form | sort -u
+    done
+    if [[ ${#files[@]} -eq 0 ]]; then
+        return 0
+    fi
+    # One grep per batch of files instead of one per file (a folder can hold
+    # thousands of transcripts); -h keeps file names out and each file is
+    # still matched on its own. Same pattern and decoding as json_field_values.
+    { printf '%s\0' "${files[@]}" | xargs -0 grep -ohE "\"cwd\":\"([^\"\\\\]|\\\\.)*\"" 2>/dev/null || true; } | \
+        sed -e 's/^"cwd":"//' -e 's/"$//' | from_history_form | sort -u
 }
 
 # Check whether an encoded history folder belongs to a project nested inside
@@ -1014,7 +1026,9 @@ session_ids_in() {
     for folder in "$@"; do
         [[ -d "$folder" && ! -L "$folder" ]] || continue
         for f in "$folder"/*.jsonl; do
-            [[ -e "$f" || -L "$f" ]] || continue
+            # Only a regular transcript is evidence: a directory or a
+            # (dangling) symlink named <id>.jsonl never claims context
+            [[ -f "$f" && ! -L "$f" ]] || continue
             id="${f##*/}"
             id="${id%.jsonl}"
             if valid_context_name "$id"; then
@@ -1109,10 +1123,13 @@ context_session_count() {
 }
 
 # Succeed if session ID $1 is referenced by a history folder other than
-# $2 (a <id>.jsonl transcript or an <id>/ subagent folder in it)
+# $2 (a <id>.jsonl transcript or an <id>/ subagent folder in it). This is a
+# retention check, so it stays conservative: any node with that name keeps
+# the context. Every direct child folder counts, including names that start
+# with one or two dots.
 session_id_shared() {
     local id="$1" own="$2" folder
-    for folder in "$PROJECTS_DIR"/*/ "$PROJECTS_DIR"/.[!.]*/; do
+    for folder in "$PROJECTS_DIR"/*/ "$PROJECTS_DIR"/.[!.]*/ "$PROJECTS_DIR"/..?*/; do
         folder="${folder%/}"
         [[ -d "$folder" ]] || continue
         if [[ "${folder##*/}" == "$own" ]]; then
@@ -1135,6 +1152,78 @@ contains_symlink() {
     [[ -d "$1" ]] || return 1
     found=$(find "$1" -type l -print 2>/dev/null) || true
     [[ -n "$found" ]]
+}
+
+# Succeed if two project paths are the same project: equal strings, or
+# existing paths that are one directory (case aliases on APFS)
+same_project_path() {
+    [[ -n "$1" && -n "$2" ]] || return 1
+    [[ "$1" == "$2" ]] && return 0
+    [[ -e "$1" && -e "$2" && "$1" -ef "$2" ]]
+}
+
+# Print the first live project other than $2 (and the optional $3) whose
+# path encodes to root folder name $1, and fail if there is none. Evidence
+# is the same as in is_child_history_folder: project paths in history.jsonl
+# and session cwd values in $PROJECTS_DIR/$1. A path is live if it is a
+# directory or listed in history.jsonl; stale cwd values of vanished paths
+# never compete. Paths that are $2 or $3 by name or filesystem identity
+# never compete, so a same-encoding rename (my_app -> my-app, $3 = the fix
+# or move destination) is not ambiguous.
+root_competing_owner() {
+    local name="$1" self="$2" other="${3:-}" projects path
+    projects=$(_extract_history_projects)
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        # POSIX encoding keeps the length; skip the subshell for the rest
+        if [[ "$PATH_ENCODING" != windows && ${#path} -ne ${#name} ]]; then
+            continue
+        fi
+        same_history_folder "$(encode_path "$path")" "$name" || continue
+        if same_project_path "$path" "$self" || same_project_path "$path" "$other"; then
+            continue
+        fi
+        if [[ -d "$path" ]] || _list_has "$projects" "$path"; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
+    return 1
+}
+
+# Succeed if anything exists at encoded name $1: the history folder or a
+# legacy entry in one of EXTRA_DIRS
+encoded_name_has_data() {
+    local name="$1" extra
+    if [[ -e "$PROJECTS_DIR/$name" || -L "$PROJECTS_DIR/$name" ]]; then
+        return 0
+    fi
+    for extra in "${EXTRA_DIRS[@]}"; do
+        if [[ -e "$CLAUDE_DIR/$extra/$name" || -L "$CLAUDE_DIR/$extra/$name" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Fail when the history folder or legacy entries at root encoded name $1
+# may belong to a live project other than $2 ($3: a destination that never
+# competes). The encoded format is lossy: /a/proj/api and /a/proj-api share
+# one name. ROOT_COMPETITOR is set to that project.
+check_root_owner() {
+    local name="$1" self="$2" other="${3:-}"
+    ROOT_COMPETITOR=""
+    encoded_name_has_data "$name" || return 0
+    ROOT_COMPETITOR=$(root_competing_owner "$name" "$self" "$other") || true
+    [[ -z "$ROOT_COMPETITOR" ]]
+}
+
+# Explain a check_root_owner refusal; nothing has been written yet
+report_root_ambiguous() {
+    local name="$1" self="$2"
+    log_error "Encoded name $name is shared by $self and the live project $ROOT_COMPETITOR (same encoded name)."
+    log_error "Its history folder and legacy context entries cannot be attributed to one of them. Separate them by hand first."
+    log_error "Refusing to continue: nothing was changed"
 }
 
 # Print the total size in KB of the given paths (relative to $CLAUDE_DIR)
@@ -1431,6 +1520,22 @@ delete_context_entries() {
     done
 }
 
+# mkdir -p for a context parent directory during unpack. Every directory
+# this creates is recorded in UNPACK_CREATED_PARENTS (outermost first), so a
+# rollback can rmdir exactly those and no pre-existing directory.
+mkdir_tracked_parent() {
+    local dir="$1" cur missing=() i
+    cur="$dir"
+    while [[ ! -e "$cur" && ! -L "$cur" ]]; do
+        missing=("$cur" ${missing[@]+"${missing[@]}"})
+        cur=$(path_dirname "$cur")
+    done
+    mkdir -p "$dir"
+    for ((i = 0; i < ${#missing[@]}; i++)); do
+        UNPACK_CREATED_PARENTS+=("${missing[$i]}")
+    done
+}
+
 # Restore session-linked context and legacy entries from an archive
 # extracted to $1. Only $2 = true writes; otherwise this counts what would
 # happen (dry run). $3 lists the archive's session IDs: only entries of
@@ -1439,11 +1544,26 @@ delete_context_entries() {
 # refused, and an existing entry is always kept, never overwritten.
 restore_archived_context() {
     local root="$1" apply="$2" ids="$3"
-    local sub dir base entry name id target extra
+    local sub dir base entry name id target extra top
+    local restore_context=true restore_legacy=true
     CONTEXT_RESTORE_NEW=0
     CONTEXT_RESTORE_KEPT=0
     LEGACY_RESTORE=()
+    # The top-level members themselves must be real directories: a symlinked
+    # root would make every descendant check run on files outside the
+    # extracted archive
+    for top in session-context extra-dirs; do
+        if [[ -L "$root/$top" ]] || [[ -e "$root/$top" && ! -d "$root/$top" ]]; then
+            log_warn "Not restoring archive member that is a symlink or not a directory: $top"
+            if [[ "$top" == session-context ]]; then
+                restore_context=false
+            else
+                restore_legacy=false
+            fi
+        fi
+    done
     for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        [[ "$restore_context" == true ]] || break
         dir="$root/session-context/$sub"
         [[ -d "$dir" && ! -L "$dir" ]] || continue
         base="$CLAUDE_DIR/$sub"
@@ -1471,14 +1591,14 @@ restore_archived_context() {
             fi
             CONTEXT_RESTORE_NEW=$((CONTEXT_RESTORE_NEW + 1))
             if [[ "$apply" == true ]]; then
-                mkdir -p "$base"
+                mkdir_tracked_parent "$base"
                 UNPACK_CREATED+=("$target")
                 cp -Rp "$entry" "$target"
             fi
         done
     done
 
-    if ! valid_encoded_name "$OLD_ENCODED" || ! valid_encoded_name "$NEW_ENCODED"; then
+    if [[ "$restore_legacy" != true ]] || ! valid_encoded_name "$OLD_ENCODED" || ! valid_encoded_name "$NEW_ENCODED"; then
         return 0
     fi
     for extra in "${EXTRA_DIRS[@]}"; do
@@ -1501,7 +1621,7 @@ restore_archived_context() {
         fi
         LEGACY_RESTORE+=("$extra/$NEW_ENCODED")
         if [[ "$apply" == true ]]; then
-            mkdir -p "$base"
+            mkdir_tracked_parent "$base"
             UNPACK_CREATED+=("$target")
             cp -Rp "$entry" "$target"
         fi
@@ -1596,7 +1716,7 @@ cleanup() {
 
     # Only perform rollback if an operation actually started modifying state
     local has_state_to_rollback=false
-    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 || ${#UNPACK_CREATED[@]} -gt 0 ]]; then
+    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 || ${#UNPACK_CREATED[@]} -gt 0 || ${#UNPACK_CREATED_PARENTS[@]} -gt 0 ]]; then
         has_state_to_rollback=true
     fi
 
@@ -1648,6 +1768,14 @@ cleanup() {
                 if [[ ${#UNPACK_CREATED[@]} -gt 0 ]]; then
                     log_info "Removed restored context entries"
                 fi
+                # Then the context parents this unpack created, innermost
+                # first, with rmdir only: a directory that is not empty
+                # (something else wrote into it) stays
+                for ((i = ${#UNPACK_CREATED_PARENTS[@]} - 1; i >= 0; i--)); do
+                    if ! rmdir -- "${UNPACK_CREATED_PARENTS[$i]}" 2>/dev/null; then
+                        log_warn "Kept context directory that is not empty: ${UNPACK_CREATED_PARENTS[$i]}"
+                    fi
+                done
                 ;;
             # remove and pack operations don't need additional rollback beyond history.jsonl
         esac
@@ -2030,6 +2158,12 @@ validate_move() {
     log_verbose "Old encoded path: $OLD_ENCODED"
     log_verbose "New encoded path: $NEW_ENCODED"
 
+    # The root folder and legacy entries must belong to this project alone
+    if ! check_root_owner "$OLD_ENCODED" "$SOURCE_ABS" "$DEST_ABS"; then
+        report_root_ambiguous "$OLD_ENCODED" "$SOURCE_ABS"
+        exit 1
+    fi
+
     # Check for history folder (warn if not found)
     if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         log_warn "No Claude history found for this project"
@@ -2052,6 +2186,13 @@ validate_move() {
 # Validate inputs for remove operation
 validate_remove() {
     validate_source_project
+
+    # Never delete a history folder or legacy entries another live project
+    # may own (same encoded name)
+    if ! check_root_owner "$OLD_ENCODED" "$SOURCE_ABS"; then
+        report_root_ambiguous "$OLD_ENCODED" "$SOURCE_ABS"
+        exit 1
+    fi
 
     # Check for history folder (warn if not found)
     if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
@@ -2129,15 +2270,33 @@ validate_pack() {
         echo "The project will be packed but without session history."
     fi
 
-    # Session-linked context of the project's sessions and legacy entries
+    # Never export a history folder or legacy entries another live project
+    # may own (same encoded name)
+    if ! check_root_owner "$OLD_ENCODED" "$SOURCE_ABS"; then
+        report_root_ambiguous "$OLD_ENCODED" "$SOURCE_ABS"
+        exit 1
+    fi
+
+    # Session-linked context of the project's sessions and legacy entries.
+    # Entries that contain a symlink are dropped from the plan here, so the
+    # preview counts what the archive will hold (execute_pack rechecks).
+    local rel
     collect_session_context "$(session_ids_in "$PROJECTS_DIR/$OLD_ENCODED")"
-    if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
-        PACK_CONTEXT=("${CONTEXT_ENTRIES[@]}")
-    fi
+    for rel in ${CONTEXT_ENTRIES[@]+"${CONTEXT_ENTRIES[@]}"}; do
+        if contains_symlink "$CLAUDE_DIR/$rel"; then
+            log_warn "Skipping session context that contains a symlink: $CLAUDE_DIR/$rel"
+            continue
+        fi
+        PACK_CONTEXT+=("$rel")
+    done
     collect_legacy_extras "$OLD_ENCODED"
-    if [[ ${#LEGACY_ENTRIES[@]} -gt 0 ]]; then
-        PACK_EXTRAS=("${LEGACY_ENTRIES[@]}")
-    fi
+    for rel in ${LEGACY_ENTRIES[@]+"${LEGACY_ENTRIES[@]}"}; do
+        if contains_symlink "$CLAUDE_DIR/$rel"; then
+            log_warn "Skipping legacy context entry that contains a symlink: $CLAUDE_DIR/$rel"
+            continue
+        fi
+        PACK_EXTRAS+=("$rel")
+    done
 }
 
 # GNU tar treats drive-letter archive paths as remote otherwise.
@@ -2529,19 +2688,29 @@ show_preview_unpack() {
 
     # Session-linked context and legacy entries (older archives have
     # neither): extract only those parts to preview them
-    local listing ids members=()
+    # Membership tests use here-strings: grep -q stops reading at the first
+    # match, and a writer in a pipe would then fail with SIGPIPE (pipefail).
+    local listing ids regular members=()
     listing=$(archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null | sed 's|^\./||') || true
-    if printf '%s\n' "$listing" | grep -q '^session-context/'; then
+    if grep -q '^session-context\(/\|$\)' <<< "$listing"; then
         members+=(session-context)
     fi
-    if printf '%s\n' "$listing" | grep -q '^extra-dirs/'; then
+    if grep -q '^extra-dirs\(/\|$\)' <<< "$listing"; then
         members+=(extra-dirs)
     fi
     if [[ ${#members[@]} -gt 0 ]]; then
         archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}" 2>/dev/null || true
-        ids=$(printf '%s\n' "$listing" | sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' | while IFS= read -r id; do
-            if valid_context_name "$id"; then printf '%s\n' "$id"; fi
-        done | sort -u)
+        # Only a regular file is a transcript, as in session_ids_in during
+        # the restore: the verbose listing's type column ("-") filters out
+        # directories, symlinks and hard links named <id>.jsonl. Valid IDs
+        # hold no spaces, so the name is the last field of the line.
+        regular=$(archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null | \
+            sed -n 's|^-.* \(\./\)\{0,1\}sessions/\([^/ ]*\)\.jsonl$|\2|p') || true
+        ids=$(LC_ALL=C comm -12 \
+            <(sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' <<< "$listing" | LC_ALL=C sort -u) \
+            <(printf '%s\n' "$regular" | LC_ALL=C sort -u) | while IFS= read -r id; do
+                if valid_context_name "$id"; then printf '%s\n' "$id"; fi
+            done)
         restore_archived_context "$TEMP_DIR" false "$ids"
         if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
             echo "Session-Linked Context:"
@@ -2550,9 +2719,15 @@ show_preview_unpack() {
         fi
         if [[ ${#LEGACY_RESTORE[@]} -gt 0 ]]; then
             echo "Legacy Per-Project Directories to restore (in $CLAUDE_DIR):"
-            local rel
+            local rel slash
             for rel in "${LEGACY_RESTORE[@]}"; do
-                echo "  $rel/"
+                # A trailing slash only for directories (a legacy entry
+                # such as debug/<encoded> can be a regular file)
+                slash=""
+                if [[ -d "$TEMP_DIR/extra-dirs/${rel%%/*}/$OLD_ENCODED" ]]; then
+                    slash="/"
+                fi
+                echo "  $rel$slash"
             done
             echo ""
         fi
@@ -3000,7 +3175,10 @@ count_sessions() {
 _list_has() {
     local list="$1"
     local val="$2"
-    printf '%s\n' "$list" | grep -qFx -- "$val" 2>/dev/null
+    # A here-string, not printf | grep -q: grep -q exits at the first match,
+    # and under pipefail the writer's SIGPIPE (141) would turn a match on a
+    # long list into a failure
+    grep -qFx -- "$val" <<< "$list" 2>/dev/null
 }
 
 # Count history.jsonl lines whose project is exactly the path, or (with a
@@ -3443,6 +3621,16 @@ execute_info() {
     fi
     echo ""
 
+    # Another live project with the same encoded name may own the history
+    # folder and the legacy entries listed below
+    if ! check_root_owner "$encoded" "$SOURCE_ABS"; then
+        echo -e "${YELLOW}Shared encoded name: ambiguous owner${NC}"
+        echo "  $encoded is also used by the live project $ROOT_COMPETITOR."
+        echo "  The session folder, session-linked context and legacy entries below"
+        echo "  may belong to it; move, fix, remove and pack refuse this project."
+        echo ""
+    fi
+
     # Session-linked context (keyed by session ID) and legacy entries
     collect_session_context "$(session_ids_in "$PROJECTS_DIR/$encoded")"
     if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
@@ -3501,6 +3689,13 @@ execute_fix_explicit() {
     echo ""
 
     local changes=0
+
+    # The old root folder and legacy entries must belong to the old path
+    # alone; the new path never competes (same-encoding renames)
+    if ! check_root_owner "$old_encoded" "$old_path" "$new_path"; then
+        report_root_ambiguous "$old_encoded" "$old_path"
+        return 1
+    fi
 
     # Plan every history folder migration (root and nested) before
     # anything is changed, and refuse symlinked or aliased folders
