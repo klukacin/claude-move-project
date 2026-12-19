@@ -380,6 +380,7 @@ The test suite covers:
 - mv-like destination behavior
 - Special characters (brackets, spaces, dots)
 - Paths with spaces, underscores and dots (including `.claude/worktrees/...` and Windows paths) across every command (Issue #11)
+- Relative paths that start with `-`, encoded names that look like options (`/n` -> `-n`), and output under `bash -O xpg_echo`
 - Symlink handling
 - Dry-run mode
 - Error conditions (missing source, existing dest)
