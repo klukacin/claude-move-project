@@ -70,8 +70,10 @@ EXTRA_DIRS=("file-history" "todos" "shell-snapshots" "debug")
 SESSION_CONTEXT_DIRS=("file-history" "todos" "tasks" "debug" "session-env")
 # Planned legacy entry migrations of a move or fix (parallel arrays): the
 # extra directory, source and destination entry names, and where each
-# source currently is while the plan is applied (its name or a staging name)
+# source currently is while the plan is applied (its name or a staging name).
+# EXTRA_KIND is "root" or "nested" (the history plan pair it follows).
 EXTRA_BASE=()
+EXTRA_KIND=()
 EXTRA_SRC=()
 EXTRA_DST=()
 EXTRA_CUR=()
@@ -1187,10 +1189,11 @@ same_encoded_entry() {
 # directory or listed in history.jsonl; stale cwd values of vanished paths
 # never compete. Paths that are $2 or $3 by name or filesystem identity
 # never compete, so a same-encoding rename (my_app -> my-app, $3 = the fix
-# or move destination) is not ambiguous. Paths at or under any further
-# argument (subtree roots) never compete either.
+# or move destination) is not ambiguous. Any further argument is one more
+# exact path (by name or filesystem identity) that never competes; paths
+# merely beneath it still do.
 root_competing_owner() {
-    local name="$1" self="$2" other="${3:-}" projects path tree skip
+    local name="$1" self="$2" other="${3:-}" projects path exempt skip
     shift 2
     [[ $# -gt 0 ]] && shift
     projects=$(_extract_history_projects)
@@ -1205,8 +1208,8 @@ root_competing_owner() {
             continue
         fi
         skip=false
-        for tree in "$@"; do
-            if path_is_or_under "$path" "$tree"; then
+        for exempt in "$@"; do
+            if same_project_path "$path" "$exempt"; then
                 skip=true
                 break
             fi
@@ -1334,8 +1337,9 @@ print_context_stays_linked() {
 # exists. Nested entries move only with a confirmed nested history folder.
 build_extra_plan() {
     local old_encoded="$1" new_encoded="$2"
-    local srcs=() dsts=() i extra base
+    local srcs=() dsts=() kinds=() i extra base
     EXTRA_BASE=()
+    EXTRA_KIND=()
     EXTRA_SRC=()
     EXTRA_DST=()
     EXTRA_CUR=()
@@ -1344,10 +1348,12 @@ build_extra_plan() {
     fi
     srcs+=("$old_encoded")
     dsts+=("$new_encoded")
+    kinds+=(root)
     for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
         if [[ "${PLAN_KIND[$i]}" == "nested" ]]; then
             srcs+=("${PLAN_SRC[$i]}")
             dsts+=("${PLAN_DST[$i]}")
+            kinds+=(nested)
         fi
     done
     for extra in "${EXTRA_DIRS[@]}"; do
@@ -1355,6 +1361,7 @@ build_extra_plan() {
         for ((i = 0; i < ${#srcs[@]}; i++)); do
             if [[ -e "$base/${srcs[$i]}" || -L "$base/${srcs[$i]}" ]]; then
                 EXTRA_BASE+=("$extra")
+                EXTRA_KIND+=("${kinds[$i]}")
                 EXTRA_SRC+=("${srcs[$i]}")
                 EXTRA_DST+=("${dsts[$i]}")
             fi
@@ -1393,17 +1400,75 @@ extra_will_merge() {
         ! extra_plan_has src "${EXTRA_BASE[$i]}" "${EXTRA_DST[$i]}"
 }
 
+# Print path $1 (at or under $2) remapped under $3: lexically, or through
+# the filesystem identity of an existing $2 (case aliases on APFS). Fails
+# if $1 is not strictly under $2.
+remap_project_path() {
+    local p="$1" old="${2%/}" new="${3%/}" rel="" cur parent
+    if [[ "$p" == "$old"/* ]]; then
+        printf '%s\n' "$new/${p#"$old"/}"
+        return 0
+    fi
+    [[ -e "$old" ]] || return 1
+    cur="$p"
+    while ! [[ -e "$cur" && "$cur" -ef "$old" ]]; do
+        parent=$(path_dirname "$cur")
+        [[ "$parent" != "$cur" ]] || return 1
+        rel="${cur##*/}${rel:+/$rel}"
+        cur="$parent"
+    done
+    [[ -n "$rel" ]] || return 1
+    printf '%s\n' "$new/$rel"
+}
+
+# Print the exact project paths behind legacy pair $1 of a move or fix from
+# $2 to $3, one per line, as source/destination pairs. The root pair is
+# $2 -> $3. A nested pair follows a confirmed nested history folder: its
+# sources are the evidence paths (session cwd values and history.jsonl
+# projects) strictly under $2 that encode to the folder's name, each with
+# its remapped path under $3. Fails when a pair cannot be established: no
+# evidence path, or one whose remapped path does not encode to the pair's
+# destination name.
+extra_pair_paths() {
+    local i="$1" old_path="$2" new_path="$3" name projects path mapped found=false
+    if [[ "${EXTRA_KIND[$i]}" == root ]]; then
+        printf '%s\n' "$old_path" "$new_path"
+        return 0
+    fi
+    name="${EXTRA_SRC[$i]}"
+    projects=$(_extract_history_projects)
+    while IFS= read -r path; do
+        if [[ -z "$path" ]] || ! same_history_folder "$(encode_path "$path")" "$name"; then
+            continue
+        fi
+        path_is_or_under "$path" "$old_path" || continue
+        if same_project_path "$path" "$old_path"; then
+            continue
+        fi
+        mapped=$(remap_project_path "$path" "$old_path" "$new_path") || return 1
+        same_encoded_entry "$(encode_path "$mapped")" "${EXTRA_DST[$i]}" || return 1
+        printf '%s\n' "$path" "$mapped"
+        found=true
+    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
+    [[ "$found" == true ]]
+}
+
 # Refuse the legacy plan before anything is changed: symlinked directories,
 # sources or destinations, aliased endpoints, collisions that are not
 # directory-into-directory merges (a file and a directory, or two files),
-# and merges into a destination entry that a live third-party project owns.
-# $1 and $2 are the old and new project paths of the move or fix: projects
-# at or under either never count as third parties (the source subtree moves
-# with it, the destination subtree is where it goes). A destination that is
-# itself a planned source is staged away first and is not merged into.
+# and merges into a destination entry that another live project owns.
+# $1 and $2 are the old and new project paths of the move or fix. For a
+# merge into an entry that stays, only the exact paths of that pair
+# (extra_pair_paths) are exempt: any other live project with the
+# destination's encoded name competes, also one inside the old or new
+# tree (a sibling such as dest/api-service of dest/api/service, or an
+# unmigrated child proj/api of proj -> proj-api). A pair whose paths cannot
+# be established is refused. A destination that is itself a planned source
+# is staged away first and is not merged into.
 validate_extra_plan() {
     local old_path="${1:-}" new_path="${2:-}"
-    local i base src dst owner checked=""
+    local i base src dst owner pair_paths checked="" key
+    local exempt=()
     for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
         base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
         src="$base/${EXTRA_SRC[$i]}"
@@ -1429,11 +1494,21 @@ validate_extra_plan() {
             log_error "Refusing to migrate: nothing was changed"
             return 1
         fi
-        # One owner check per destination name (it covers every directory)
-        if [[ -n "$old_path" ]] && extra_will_merge "$i" && \
-            ! _list_has "$checked" "${EXTRA_DST[$i]}"; then
-            checked="${checked}${checked:+$'\n'}${EXTRA_DST[$i]}"
-            if owner=$(root_competing_owner "${EXTRA_DST[$i]}" "$old_path" "$new_path" "$old_path" "$new_path"); then
+        # One owner check per pair (it covers every directory)
+        key="${EXTRA_SRC[$i]}/${EXTRA_DST[$i]}"
+        if [[ -n "$old_path" ]] && extra_will_merge "$i" && ! _list_has "$checked" "$key"; then
+            checked="${checked}${checked:+$'\n'}${key}"
+            if ! pair_paths=$(extra_pair_paths "$i" "$old_path" "$new_path"); then
+                log_error "Cannot attribute legacy context entry $src to an exact project path under $old_path."
+                log_error "Merging it into $dst could mix the data of two projects. Separate them by hand first."
+                log_error "Refusing to migrate: nothing was changed"
+                return 1
+            fi
+            exempt=()
+            while IFS= read -r owner; do
+                exempt+=("$owner")
+            done <<< "$pair_paths"
+            if owner=$(root_competing_owner "${EXTRA_DST[$i]}" "${exempt[@]}"); then
                 log_error "Destination legacy context entry $dst belongs to the live project $owner (same encoded name)."
                 log_error "Merging into it would mix the data of two projects. Separate them by hand first."
                 log_error "Refusing to migrate: nothing was changed"
