@@ -262,8 +262,27 @@ encode_path() {
     if [[ "$PATH_ENCODING" == windows ]]; then
         path=$(windows_path "$path")
     fi
-    # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2
-    echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
+    # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2.
+    # printf, not echo: /n and /e encode to "-n" and "-e", which echo takes
+    # for options.
+    local encoded="${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
+    if [[ -z "$encoded" ]]; then
+        log_error "Cannot encode an empty project path"
+        return 1
+    fi
+    printf '%s\n' "$encoded"
+}
+
+# Encode every non-empty path in the newline-separated list $1, one per line.
+# Fails if any path cannot be encoded, so callers never mistake a project
+# for an unknown (orphaned) session folder.
+encode_path_list() {
+    local path encoded
+    while IFS= read -r path; do
+        [[ -z "$path" ]] && continue
+        encoded=$(encode_path "$path") || return 1
+        printf '%s\n' "$encoded"
+    done <<< "$1"
 }
 
 # MSYS mount aliases such as /tmp need the same drive path as Claude Code.
@@ -1416,7 +1435,7 @@ validate_source_project() {
     fi
 
     # Calculate encoded path
-    OLD_ENCODED=$(encode_path "$SOURCE_ABS")
+    OLD_ENCODED=$(encode_path "$SOURCE_ABS") || exit 1
     log_verbose "Encoded path: $OLD_ENCODED"
 }
 
@@ -1474,7 +1493,7 @@ validate_move() {
     fi
 
     # Calculate new encoded path
-    NEW_ENCODED=$(encode_path "$DEST_ABS")
+    NEW_ENCODED=$(encode_path "$DEST_ABS") || exit 1
     log_verbose "Old encoded path: $OLD_ENCODED"
     log_verbose "New encoded path: $NEW_ENCODED"
 
@@ -1604,7 +1623,7 @@ validate_unpack() {
     fi
 
     # Calculate new encoded path
-    NEW_ENCODED=$(encode_path "$DEST_ABS")
+    NEW_ENCODED=$(encode_path "$DEST_ABS") || exit 1
     log_verbose "New encoded path: $NEW_ENCODED"
 
     # Check if session folder already exists
@@ -2307,12 +2326,7 @@ execute_list() {
     # Note: We can't reliably decode encoded paths (hyphens in names collide),
     # so we check if any known project encodes to each session folder
     local known_encoded=""
-    if [[ -n "$seen" ]]; then
-        while IFS= read -r kp; do
-            [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
-        done <<< "$seen"
-    fi
+    known_encoded=$(encode_path_list "$seen") || exit 1
 
     if [[ -d "$PROJECTS_DIR" ]]; then
         for session_dir in "$PROJECTS_DIR"/*/; do
@@ -2469,12 +2483,7 @@ execute_verify() {
     # Build a list of all encoded paths that map to known history projects
     log_info "Checking session folders..."
     local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r pp; do
-            [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
-        done <<< "$unique_projects"
-    fi
+    known_encoded=$(encode_path_list "$unique_projects") || exit 1
 
     local orphaned_sessions=""
     local orphaned_count=0
@@ -2559,12 +2568,7 @@ execute_prune() {
     unique_projects=$(_extract_history_projects)
 
     local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r pp; do
-            [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
-        done <<< "$unique_projects"
-    fi
+    known_encoded=$(encode_path_list "$unique_projects") || exit 1
 
     # Find orphaned session folders
     local orphaned=""
@@ -2639,7 +2643,7 @@ execute_prune() {
 # Execute info operation
 execute_info() {
     local encoded
-    encoded=$(encode_path "$SOURCE_ABS")
+    encoded=$(encode_path "$SOURCE_ABS") || exit 1
 
     echo ""
     echo "Claude Code Project Info"
@@ -2734,9 +2738,9 @@ execute_fix_explicit() {
     local new_path="$2"
     local confirmed="${3:-false}"
     local old_encoded
-    old_encoded=$(encode_path "$old_path")
+    old_encoded=$(encode_path "$old_path") || exit 1
     local new_encoded
-    new_encoded=$(encode_path "$new_path")
+    new_encoded=$(encode_path "$new_path") || exit 1
 
     log_info "Fixing: $old_path → $new_path"
     echo ""
@@ -2961,12 +2965,7 @@ execute_fix_auto() {
     # Also check orphaned session folders (ones not matching any history entry)
     # Build known encoded paths from history
     local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r kp; do
-            [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
-        done <<< "$unique_projects"
-    fi
+    known_encoded=$(encode_path_list "$unique_projects") || exit 1
 
     if [[ -d "$PROJECTS_DIR" ]]; then
         for session_dir in "$PROJECTS_DIR"/*/; do
