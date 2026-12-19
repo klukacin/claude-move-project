@@ -127,15 +127,22 @@ commits each fix before the next, so rollback covers only the fix in progress.
   before any write when a history folder or legacy entry exists at the root
   encoded name and `root_competing_owner` finds another live project with
   that name (`history.jsonl` paths and session `cwd` values; the source and
-  the move/fix destination never compete, by name or `-ef`). `--info`
-  reports the ambiguous owner.
+  the move/fix destination never compete, by name or `-ef`). Candidate
+  names match through `same_encoded_entry`: equal names, the same history
+  folder, or the same existing legacy entry in any `EXTRA_DIRS` directory
+  (`-ef`, so APFS case aliases count without case folding). `--info`
+  reports the ambiguous owner. `validate_extra_plan <old> <new>` also
+  refuses a merge into an existing destination legacy entry whose encoded
+  name a live project outside both the old and new subtrees owns.
 - `--remove` (`plan_remove_context`) skips sessions referenced by another
   history folder (`session_id_shared`, every direct child including `..*`).
   `--pack` stores `session-context/` and `extra-dirs/`, and `validate_pack`
   already drops entries that contain a symlink; `--unpack`
   (`restore_archived_context`) refuses symlinked or non-directory top-level
-  members, restores only known entries of archived sessions (the preview
-  takes regular transcripts from `tar -tv`), refuses symlinks, keeps
+  members, restores only known entries of archived sessions (preview and
+  restore both take regular transcripts from `tar -tv` via
+  `archive_session_ids`; the restore also intersects them with the
+  extracted regular files from `session_ids_in`), refuses symlinks, keeps
   existing entries and records created ones in `UNPACK_CREATED` and created
   context parents in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
 - Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
