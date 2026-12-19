@@ -3911,6 +3911,197 @@ test_context_unpack_preview_regular_legacy_file() {
     assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$new_enc" 2>/dev/null)" "legacy log" "The legacy file should be restored" || return 1
 }
 
+# QA v2: on a case-insensitive filesystem /work/proj/api and /work/Proj-api
+# encode to -...-proj-api and -...-Proj-api, two names that address the same
+# legacy entries. No history folder exists, so only the legacy entries
+# prove that the live sibling owns them.
+setup_case_alias_legacy() {
+    CASE_NESTED="$TEST_DIR/work/proj/api"
+    CASE_SIBLING="$TEST_DIR/work/Proj-api"
+    mkdir -p "$CASE_NESTED" "$CASE_SIBLING"
+    CASE_SIB_ENC=$(encode_path "$CASE_SIBLING")
+    index_project "$CASE_SIBLING"
+    add_legacy_extras "$CASE_SIB_ENC" sibling
+}
+
+# Refusals for both case-alias variants: nothing may change, no archive
+assert_case_alias_refusals() {
+    local dest="$TEST_DIR/work/dest" archive="$TEST_DIR/api.claudepack" output
+    assert_refused_before_writes "remove must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --remove "$CASE_NESTED" -f || return 1
+    assert_refused_before_writes "move must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" "$CASE_NESTED" "$dest" -f || return 1
+    assert_refused_before_writes "pack must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --pack "$CASE_NESTED" "$archive" -f || return 1
+    assert_not_exists "$archive" "No archive may be written for an ambiguous root" || return 1
+    mv "$CASE_NESTED" "$dest"
+    assert_refused_before_writes "fix must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --fix --from "$CASE_NESTED" --to "$dest" -f || return 1
+    mv "$dest" "$CASE_NESTED"
+
+    output=$("$SCRIPT" --info "$CASE_NESTED" 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "ambiguous owner" "Info should flag the case-aliased legacy entries" || return 1
+    assert_output_has "$output" "$CASE_SIBLING" "Info should name the competing project" || return 1
+    assert_legacy_extras "$CASE_SIB_ENC" sibling || return 1
+    assert_dir_exists "$CASE_SIBLING" || return 1
+}
+
+test_context_case_alias_legacy_only() {
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    setup_case_alias_legacy
+    assert_eq "$(encode_path "$CASE_NESTED")" "$(encode_path "$TEST_DIR/work/proj-api")" \
+        "Fixture: the nested path must encode to the lower-case name" || return 1
+    assert_case_alias_refusals
+}
+
+test_context_case_alias_dual_indexed() {
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    setup_case_alias_legacy
+    index_project "$CASE_NESTED"
+    assert_case_alias_refusals || return 1
+
+    # Automatic fix: the nested project moved to /work/new/api, the only
+    # match; the sibling's entries must not follow it
+    mkdir -p "$TEST_DIR/work/new"
+    mv "$CASE_NESTED" "$TEST_DIR/work/new/api"
+    assert_refused_before_writes "automatic fix must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --fix -f || return 1
+    assert_legacy_extras "$CASE_SIB_ENC" sibling || return 1
+    assert_no_legacy_extras "$(encode_path "$TEST_DIR/work/new/api")" || return 1
+}
+
+# On a case-sensitive filesystem the two names are different entries: the
+# nested project's own legacy entries move and the sibling's stay
+test_context_case_names_distinct_when_case_sensitive() {
+    if fs_is_case_insensitive; then
+        log_skip "Filesystem is case-insensitive, skipping"
+        return 0
+    fi
+    local nested="$TEST_DIR/work/proj/api" sibling="$TEST_DIR/work/Proj-api" dest="$TEST_DIR/work/dest"
+    mkdir -p "$nested" "$sibling"
+    index_project "$sibling"
+    index_project "$nested"
+    add_legacy_extras "$(encode_path "$sibling")" sibling
+    add_legacy_extras "$(encode_path "$nested")" nested
+    "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_legacy_extras "$(encode_path "$sibling")" sibling || return 1
+    assert_legacy_extras "$(encode_path "$dest")" nested || return 1
+}
+
+# QA v2: moving or fixing /work/dest to /work/proj/api must not merge its
+# legacy entries into those of the unrelated live project /work/proj-api
+setup_destination_owner() {
+    DST_SOURCE="$TEST_DIR/work/dest"
+    DST_TARGET="$TEST_DIR/work/proj/api"
+    DST_OWNER="$TEST_DIR/work/proj-api"
+    mkdir -p "$DST_SOURCE" "$DST_OWNER" "$TEST_DIR/work/proj"
+    index_project "$DST_OWNER"
+    index_project "$DST_SOURCE"
+    DST_OWNER_ENC=$(encode_path "$DST_OWNER")
+    mkdir -p "$MOCK_CLAUDE_DIR/debug/$DST_OWNER_ENC" "$MOCK_CLAUDE_DIR/debug/$(encode_path "$DST_SOURCE")"
+    echo other > "$MOCK_CLAUDE_DIR/debug/$DST_OWNER_ENC/other"
+    echo own > "$MOCK_CLAUDE_DIR/debug/$(encode_path "$DST_SOURCE")/own"
+}
+
+test_extra_dirs_refuse_third_party_destination_owner() {
+    local output
+    setup_destination_owner
+    assert_refused_before_writes "move must refuse to merge into a live third party's legacy entry" \
+        "$SCRIPT" "$DST_SOURCE" "$DST_TARGET" -f || return 1
+    output=$("$SCRIPT" "$DST_SOURCE" "$DST_TARGET" -f 2>&1) || true
+    assert_output_has "$output" "$DST_OWNER" "The refusal should name the live owner" || return 1
+
+    mv "$DST_SOURCE" "$DST_TARGET"
+    assert_refused_before_writes "fix must refuse to merge into a live third party's legacy entry" \
+        "$SCRIPT" --fix --from "$DST_SOURCE" --to "$DST_TARGET" -f || return 1
+    assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$DST_OWNER_ENC")" other "The owner's entry must stay its own" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$(encode_path "$DST_SOURCE")/own")" own "The source entry must stay" || return 1
+}
+
+# Controls: a destination legacy entry that belongs to the destination path
+# itself (an earlier project at that path) is merged as before, also when
+# no third party is involved
+test_extra_dirs_destination_own_entry_merges() {
+    local op src="$TEST_DIR/work/src" dest="$TEST_DIR/work/dest" dest_enc
+    dest_enc=$(encode_path "$dest")
+    for op in move fix; do
+        rm -rf "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/debug"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        mkdir -p "$src" "$MOCK_CLAUDE_DIR/debug/$dest_enc" "$MOCK_CLAUDE_DIR/debug/$(encode_path "$src")"
+        index_project "$src"
+        index_project "$dest"
+        echo earlier > "$MOCK_CLAUDE_DIR/debug/$dest_enc/earlier"
+        echo own > "$MOCK_CLAUDE_DIR/debug/$(encode_path "$src")/own"
+        if [[ "$op" == move ]]; then
+            "$SCRIPT" "$src" "$dest" -f || return 1
+        else
+            mv "$src" "$dest"
+            "$SCRIPT" --fix --from "$src" --to "$dest" -f || return 1
+        fi
+        assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$dest_enc" | tr '\n' ' ')" "earlier own " \
+            "$op should merge into the destination's own legacy entry" || return 1
+    done
+}
+
+# QA v2: a crafted archive whose sessions/<id>.jsonl is a hard link record
+# (tar type h) is not a regular transcript; preview and restore must agree
+test_context_unpack_hardlink_transcript() {
+    local stage="$TEST_DIR/hardpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local archive="$TEST_DIR/hard.claudepack" preview output
+    stage_minimal_archive "$stage" "$old"
+    rm "$stage/sessions/$CTX_A.jsonl"
+    if ! ln "$stage/project/README.md" "$stage/sessions/$CTX_A.jsonl" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    mkdir -p "$stage/session-context/debug"
+    echo archived > "$stage/session-context/debug/$CTX_A.txt"
+    write_archive "$stage" "$archive" "$old"
+    if ! (cd "$TEST_DIR" && tar -tvzf hard.claudepack) | grep -q "^h.*sessions/$CTX_A\.jsonl"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+
+    preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+    assert_output_lacks "$preview" "to restore" "Preview must not count context of a hard-linked transcript" || return 1
+    assert_output_has "$preview" "unexpected archive entry: session-context/debug/$CTX_A.txt" \
+        "Preview should call the log unexpected" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "unexpected archive entry: session-context/debug/$CTX_A.txt" \
+        "Unpack should call the log unexpected, like the preview" || return 1
+    assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+        "Unpack should restore what the preview announced" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "The log of a hard-linked transcript must not be restored" || return 1
+}
+
+# Control: a native pack of two locally hard-linked transcripts stores
+# regular members and restores the context of both sessions
+test_context_pack_unpack_local_hardlinks() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" output
+    rm "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_B.jsonl"
+    if ! ln "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_A.jsonl" "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_B.jsonl" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "2 item(s) to restore" "Preview should count both logs" || return 1
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Restored 2 session-linked context item(s)" "Unpack should restore both logs" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" "a debug" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt" 2>/dev/null)" "b debug" || return 1
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -4100,6 +4291,14 @@ main() {
         test_context_pack_preview_skips_symlinks
         test_context_unpack_rollback_removes_new_parents
         test_context_unpack_preview_regular_legacy_file
+        # QA v2 regressions (issue #5)
+        test_context_case_alias_legacy_only
+        test_context_case_alias_dual_indexed
+        test_context_case_names_distinct_when_case_sensitive
+        test_extra_dirs_refuse_third_party_destination_owner
+        test_extra_dirs_destination_own_entry_merges
+        test_context_unpack_hardlink_transcript
+        test_context_pack_unpack_local_hardlinks
     )
 
     # Run specific test or all tests
