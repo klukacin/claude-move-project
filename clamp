@@ -2757,18 +2757,28 @@ manifest_value() {
 # Print the session IDs of the regular <id>.jsonl transcripts in the
 # archive's sessions/ member, sorted and unique. $1 is the plain listing
 # (tar -tz, "./" prefixes removed). Only a regular file is a transcript:
-# the verbose listing's type column ("-") filters out directories, symlinks
-# and hard link records named <id>.jsonl. Valid IDs hold no spaces, so the
-# name is the last field of the line. The unpack preview and the restore
-# both use this policy, so they agree on what is restored.
+# the type column of the verbose listing must be bound to the exact member
+# name, so every line is parsed field by field. Under LC_ALL=C GNU tar
+# prints "<mode> <owner>/<group> <size> YYYY-MM-DD HH:MM[:SS] <name>" and
+# bsdtar "<mode> <links> <owner> <group> <size> Mon DD HH:MM|YYYY <name>";
+# the name is everything after the single space that follows the time or
+# year, so an unrelated member such as "project/example sessions/<id>.jsonl"
+# never counts. An ID qualifies if a regular record "[./]sessions/<id>.jsonl"
+# exists and no other record (hard link, symlink, directory) has that
+# name. IDs hold no slash or space. The unpack preview and the restore both
+# use this policy, so they agree on what is restored.
 archive_session_ids() {
-    local listing="$1" regular
-    regular=$(archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null | \
-        sed -n 's|^-.* \(\./\)\{0,1\}sessions/\([^/ ]*\)\.jsonl$|\2|p') || true
+    local listing="$1" records regular special
+    records=$(LC_ALL=C archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null | LC_ALL=C sed -nE \
+        -e 's/^(.)[^ ]* +[^ ]+ +[0-9,]+ +[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(:[0-9]{2})? (.*)$/\1 \3/p' \
+        -e 't' \
+        -e 's/^(.)[^ ]* +[0-9]+ +[^ ]+ +[^ ]+ +[0-9,]+ +[A-Z][a-z][a-z] +[0-9]{1,2} +([0-9]{1,2}:[0-9]{2}|[0-9]{4}) (.*)$/\1 \3/p') || true
+    regular=$(LC_ALL=C sed -nE 's|^- (\./)?sessions/([^/ ]+)\.jsonl$|\2|p' <<< "$records" | LC_ALL=C sort -u)
+    special=$(LC_ALL=C sed -nE 's|^[^-] (\./)?sessions/([^/ ]+)\.jsonl([/ ].*)?$|\2|p' <<< "$records" | LC_ALL=C sort -u)
     LC_ALL=C comm -12 \
         <(sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' <<< "$listing" | LC_ALL=C sort -u) \
-        <(printf '%s\n' "$regular" | LC_ALL=C sort -u) | while IFS= read -r id; do
-            if valid_context_name "$id"; then printf '%s\n' "$id"; fi
+        <(LC_ALL=C comm -23 <(printf '%s\n' "$regular") <(printf '%s\n' "$special")) | while IFS= read -r id; do
+            if [[ -n "$id" ]] && valid_context_name "$id"; then printf '%s\n' "$id"; fi
         done
 }
 
