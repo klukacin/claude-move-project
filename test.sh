@@ -3175,6 +3175,20 @@ test_printed_commands_quote_paths() {
         'The automatic --fix hint must name the broken path as one argument'
 }
 
+# Bug: automatic --fix passed the project name to find -name as a glob, so
+# "My App [v1]" was never found and a decoy "My App v" matched instead.
+test_fix_auto_escapes_glob_in_name() {
+    local old="$TEST_DIR/old place/My App [v1]" new="$TEST_DIR/new place/My App [v1]"
+    create_mock_project "$old"
+    mkdir -p "$TEST_DIR/new place/My App v"
+    mv "$old" "$TEST_DIR/new place/"
+    local output
+    output=$("$SCRIPT" --fix -f) || return 1
+    assert_output_has "$output" "Possible match: $new" 'The bracketed name must be matched literally' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new\"" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "My App v\"" 'The decoy must not be chosen' || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")"
+}
 
 
 test_encode_path_issue11_examples() {
@@ -3600,6 +3614,7 @@ main() {
         test_win_info_remove_and_prune
         # Issue #11: spaces, underscores and dots in paths
         test_printed_commands_quote_paths
+        test_fix_auto_escapes_glob_in_name
         test_encode_path_issue11_examples
         test_spaces_list_verify_prune
         test_spaces_move_nested_worktree

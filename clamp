@@ -402,6 +402,12 @@ shell_quote() {
     fi
 }
 
+# Escape a literal name for find -name, which reads it as a glob: a project
+# called "My App [v1]" must not match "My App v".
+escape_glob() {
+    printf '%s\n' "$1" | sed 's/[][*?\\]/\\&/g'
+}
+
 # Rewrite project paths in history.jsonl: the exact path, plus the prefix
 # rule (trailing slash) for projects nested inside it. Paths are matched in
 # their JSON-escaped form, then escaped for sed.
@@ -3011,7 +3017,7 @@ execute_fix_auto() {
                         matches="${matches}${matches:+$'\n'}${match_abs}"
                         match_seen="${match_seen}${match_seen:+$'\n'}${match_abs}"
                     fi
-                done < <(find "$search_dir" -maxdepth 3 -type d -name "$bp_name" 2>/dev/null)
+                done < <(find "$search_dir" -maxdepth 3 -type d -name "$(escape_glob "$bp_name")" 2>/dev/null)
             fi
         done
 
