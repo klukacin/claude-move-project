@@ -783,6 +783,91 @@ test_fix_auto_detect() {
     assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$old_abs" "History should not contain old path" || return 1
 }
 
+test_fix_auto_missing_history() {
+    rm "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    rmdir "$MOCK_CLAUDE_DIR/projects" || return 1
+
+    "$SCRIPT" --fix > "$TEST_DIR/output" || return 1
+    assert_contains "$TEST_DIR/output" "No broken references found" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects"
+}
+
+test_fix_auto_orphan_only() {
+    local orphan="$MOCK_CLAUDE_DIR/projects/-orphan"
+    local output="$TEST_DIR/output"
+    mkdir "$orphan" || return 1
+    # A display label passed to find would match this unrelated directory.
+    mkdir "$TEST_DIR/-orphan)" || return 1
+
+    local state
+    for state in empty missing; do
+        if [[ "$state" == missing ]]; then
+            rm "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+        fi
+        "$SCRIPT" --fix -f > "$output" || return 1
+        assert_contains "$output" "$orphan" || return 1
+        assert_not_contains "$output" "Possible match" || return 1
+        assert_not_contains "$output" 'clamp --fix --from "(orphaned' || return 1
+        assert_contains "$output" "clamp --prune" || return 1
+        assert_contains "$output" "clamp --fix --from <original-path> --to <new-path>" || return 1
+        assert_dir_exists "$orphan" || return 1
+    done
+}
+
+test_fix_auto_mixed_references() {
+    local old="$TEST_DIR/old/app" new="$TEST_DIR/new/app"
+    local orphan="$MOCK_CLAUDE_DIR/projects/-unrelated"
+    local output="$TEST_DIR/output"
+    create_mock_project "$old" || return 1
+    mkdir "$TEST_DIR/new" "$orphan" || return 1
+    mv "$old" "$new" || return 1
+
+    "$SCRIPT" --fix -f > "$output" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new" || return 1
+    assert_contains "$output" "$orphan" || return 1
+    assert_not_contains "$output" 'clamp --fix --from "(orphaned' || return 1
+    assert_contains "$output" "Fixed 1 of 1" || return 1
+    assert_dir_exists "$orphan"
+}
+
+test_fix_invalid_selection() {
+    local output="$TEST_DIR/output"
+    mkdir "$TEST_DIR/app" || return 1
+    printf '{"project":"%s"}\n' "$TEST_DIR/a/app" "$TEST_DIR/b/app" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    if "$SCRIPT" --fix "$TEST_DIR/app" <<< "no_such_choice" > "$output" 2>&1; then
+        return 1
+    fi
+    assert_not_contains "$output" "unbound variable" || return 1
+    assert_contains "$output" "Invalid selection"
+}
+
+test_fix_auto_invalid_selection() {
+    local output="$TEST_DIR/output"
+    mkdir -p "$TEST_DIR/a/app" "$TEST_DIR/b/app" || return 1
+    printf '{"project":"%s"}\n' "$TEST_DIR/old/app" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    if "$SCRIPT" --fix <<< "no_such_choice" > "$output" 2>&1; then
+        return 1
+    fi
+    assert_contains "$output" "Invalid selection"
+}
+
+test_missing_config_location() {
+    if (unset HOME CLAUDE_CONFIG_DIR; "$SCRIPT" --list) > "$TEST_DIR/output" 2>&1; then
+        return 1
+    fi
+    assert_not_contains "$TEST_DIR/output" "unbound variable" || return 1
+    assert_contains "$TEST_DIR/output" "CLAUDE_CONFIG_DIR"
+}
+
+test_fix_auto_without_home() {
+    local old="$TEST_DIR/old/app" new="$TEST_DIR/new/app"
+    mkdir -p "$new" || return 1
+    printf '{"project":"%s"}\n' "$old" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    (unset HOME; CLAUDE_CONFIG_DIR="$MOCK_CLAUDE_DIR" "$SCRIPT" --fix -f) || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$new"
+}
+
 test_fix_nothing_broken() {
     # Create healthy project
     create_mock_project "$TEST_DIR/all-good"
@@ -3121,6 +3206,13 @@ main() {
         test_info_basic
         test_fix_explicit
         test_fix_auto_detect
+        test_fix_auto_missing_history
+        test_fix_auto_orphan_only
+        test_fix_auto_mixed_references
+        test_fix_invalid_selection
+        test_fix_auto_invalid_selection
+        test_missing_config_location
+        test_fix_auto_without_home
         test_fix_nothing_broken
         # prune tests
         test_prune_orphaned
