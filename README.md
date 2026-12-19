@@ -365,16 +365,32 @@ What each operation does:
   fails.
 - **`--pack`**: the context of the project's sessions is stored under
   `session-context/` and legacy entries under `extra-dirs/`; `manifest.json`
-  records a summary. Entries that contain a symlink are skipped.
+  records a summary. Entries that contain a symlink are skipped, and the
+  preview already leaves them out of its counts.
 - **`--unpack`**: restores both. Only known directories and entries of
-  sessions in the archive are restored; symlinks and symlinked target
+  sessions in the archive are restored; symlinks (including symlinked
+  `session-context/` or `extra-dirs/` members) and symlinked target
   directories are refused, and an entry that already exists is kept (with a
-  warning), never overwritten. `--dry-run` shows what would be restored.
-  Archives made by older clamp versions unpack as before.
+  warning), never overwritten. `--dry-run` shows what would be restored. If
+  the unpack fails later, the restored entries and any context directories
+  it created are removed again. Archives made by older clamp versions unpack
+  as before.
 - **`--remove`**: deletes the context of the project's sessions, except for
   sessions that another history folder in `~/.claude/projects/` also
   references, and the project's legacy entries.
 - **`--info`**: shows counts and sizes per directory.
+
+Only a regular `<id>.jsonl` file counts as a session: a directory or a
+symlink with that name never claims context.
+
+The encoded name is lossy, so `/a/proj/api` and `/a/proj-api` share the
+history folder and legacy names `-a-proj-api`. If another live project (an
+existing directory or a `history.jsonl` entry, found through `history.jsonl`
+and the session `cwd` values) shares the source's encoded name while a
+history folder or legacy entry exists under it, move, `--fix`, `--remove`
+and `--pack` refuse before any write, and `--info` reports the ambiguous
+owner. Separate the two projects by hand first. A same-encoding rename such
+as `my_app` -> `my-app` is not ambiguous.
 - **`--prune`**: only removes orphaned folders in `~/.claude/projects/`; it
   never looks inside the context directories.
 
@@ -453,7 +469,8 @@ The test suite covers:
   rollback, `--fix`, `--remove`, pack/unpack, `--info`) and session-linked
   context (stays in place on move, pack/unpack round trip, collisions, old
   archives, unsafe archive entries, shared-session guard on `--remove`,
-  global shell snapshots, `--info`)
+  global shell snapshots, `--info`), shared encoded root names, large session
+  lists, fake transcripts and unpack rollback
 
 Continuous integration runs the suite on Ubuntu, macOS, and Windows (Git Bash), plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.
 

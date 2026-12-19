@@ -33,7 +33,7 @@ Test locally by running with `--dry-run` flag:
 - Encoded path format is lossy (can't decode back), use history.jsonl as source of truth
 - `--encoding windows` normalizes MSYS `/d/...`, forward/backslash Windows paths, and UNC paths via `windows_path`, `to_history_form`/`from_history_form`, `path_dirname`, and `filesystem_pwd` while keeping `encode_path`'s ASCII non-alphanumeric replacement rule intact and preserving `CLAUDE_CONFIG_DIR`
 - Interactive confirmations use `read_confirmation` (stdin works for both tty and piped runs); auto-detect `--fix` iterates `$broken_paths` on FD 3 (`3<<<`) so confirmations never consume loop lines
-- `_list_has` uses `grep -qFx --` (note `--` to handle values starting with `-`)
+- `_list_has` uses `grep -qFx --` (note `--` to handle values starting with `-`) on a here-string: never `printf | grep -q`, which fails with SIGPIPE (141) under `pipefail` when the match comes early in a long list
 
 ## Migration Sequence
 
@@ -111,8 +111,9 @@ commits each fix before the next, so rollback covers only the fix in progress.
 - Session-linked context (`SESSION_CONTEXT_DIRS`): `file-history/<id>/`,
   `todos/<id>.json`, `todos/<id>-agent-*.json`, `tasks/<id>/`,
   `debug/<id>.txt`, `session-env/<id>/`, keyed by the session ID of a
-  `<id>.jsonl` in the history folder. `session_ids_in` discovers IDs and
-  `valid_context_name` rejects empty, `.`, `..`, slash and glob names.
+  `<id>.jsonl` in the history folder. `session_ids_in` discovers IDs (only
+  regular, non-symlink transcripts count) and `valid_context_name` rejects
+  empty, `.`, `..`, slash and glob names.
   Move/fix never touch these (IDs do not change); previews report them via
   `print_context_stays_linked`.
 - Legacy encoded-path entries (`EXTRA_DIRS`: file-history, todos,
@@ -122,11 +123,21 @@ commits each fix before the next, so rollback covers only the fix in progress.
   any write, `apply_extra_plan` stages/renames/merges through `journal_mv`
   and `_merge_dir_contents` (deferred rmdir), `commit_extra_plan` unstages
   leftovers.
+- Root ownership: `check_root_owner` (move, fix, remove, pack) refuses
+  before any write when a history folder or legacy entry exists at the root
+  encoded name and `root_competing_owner` finds another live project with
+  that name (`history.jsonl` paths and session `cwd` values; the source and
+  the move/fix destination never compete, by name or `-ef`). `--info`
+  reports the ambiguous owner.
 - `--remove` (`plan_remove_context`) skips sessions referenced by another
-  history folder (`session_id_shared`). `--pack` stores `session-context/`
-  and `extra-dirs/`; `--unpack` (`restore_archived_context`) restores only
-  known entries of archived sessions, refuses symlinks, keeps existing
-  entries and records created ones in `UNPACK_CREATED` for rollback.
+  history folder (`session_id_shared`, every direct child including `..*`).
+  `--pack` stores `session-context/` and `extra-dirs/`, and `validate_pack`
+  already drops entries that contain a symlink; `--unpack`
+  (`restore_archived_context`) refuses symlinked or non-directory top-level
+  members, restores only known entries of archived sessions (the preview
+  takes regular transcripts from `tar -tv`), refuses symlinks, keeps
+  existing entries and records created ones in `UNPACK_CREATED` and created
+  context parents in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
 - Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
   involved. Never touch `~/.claude.json`.
 
