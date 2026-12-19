@@ -3847,7 +3847,8 @@ test_known_list_lookup_error_fails_closed() {
 }
 
 # Bug: an empty --from/--to/--fix operand, or --from without --to, fell back
-# to automatic repair and rewrote unrelated projects.
+# to automatic repair and rewrote unrelated projects. A new path given both
+# as an argument and with --to silently replaced the --to value.
 test_fix_rejects_empty_or_partial_operands() {
     local name mode flag output before expected history="$MOCK_CLAUDE_DIR/history.jsonl"
     for name in 'My App' other; do
@@ -3856,13 +3857,14 @@ test_fix_rejects_empty_or_partial_operands() {
     done
     cd "$TEST_DIR" || return 1
     before=$(tree_snapshot "$MOCK_CLAUDE_DIR") || return 1
-    for mode in blank_to from_only blank_fix blank_from blank_to_only; do
+    for mode in blank_to from_only blank_fix blank_from blank_to_only to_and_arg; do
         case "$mode" in
             blank_to) set -- --from 'old/My App' --to '' ;;
             from_only) set -- --from 'old/My App' ;;
             blank_fix) set -- '' ;;
             blank_from) set -- --from '' --to 'new/My App' ;;
             blank_to_only) set -- --to '' ;;
+            to_and_arg) set -- --from 'old/My App' --to 'new/My App' 'new/other' ;;
         esac
         for flag in --dry-run -f; do
             if output=$("$SCRIPT" --fix "$@" "$flag" 2>&1); then
