@@ -1160,6 +1160,8 @@ cleanup() {
 parse_args() {
     local arg1_set=false
     local arg2_set=false
+    local fix_from_set=false
+    local fix_to_set=false
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -1189,7 +1191,12 @@ parse_args() {
                     log_error "--from requires a path argument"
                     exit 1
                 fi
+                if [[ -z "$1" ]]; then
+                    log_error "Empty path argument for --from"
+                    exit 1
+                fi
                 FIX_FROM="$1"
+                fix_from_set=true
                 shift
                 ;;
             --to)
@@ -1198,7 +1205,12 @@ parse_args() {
                     log_error "--to requires a path argument"
                     exit 1
                 fi
+                if [[ -z "$1" ]]; then
+                    log_error "Empty path argument for --to"
+                    exit 1
+                fi
                 FIX_TO="$1"
+                fix_to_set=true
                 shift
                 ;;
             --encoding)
@@ -1297,6 +1309,13 @@ parse_args() {
                 exit 1
                 ;;
             *)
+                # An empty path (often an unset, quoted variable) must not
+                # pick another mode, such as automatic --fix.
+                if [[ -z "$1" ]]; then
+                    log_error "Empty path argument"
+                    echo "Use --help for usage information"
+                    exit 1
+                fi
                 if [[ "$arg1_set" == false ]]; then
                     ARG1="$1"
                     arg1_set=true
@@ -1395,9 +1414,23 @@ parse_args() {
             # No arguments required
             ;;
         fix)
-            # Optional: single path arg or --from/--to
+            # Optional: single path arg or --from/--to. A --from without a
+            # --to never falls back to automatic repair of every project.
+            if [[ "$fix_from_set" == true && "$fix_to_set" == false ]]; then
+                log_error "--from requires --to <new-path>"
+                echo "Usage: clamp --fix --from <old-path> --to <new-path>"
+                exit 1
+            fi
             if [[ "$arg1_set" == true ]]; then
+                if [[ "$fix_to_set" == true ]]; then
+                    log_error "Give the new path either as an argument or with --to, not both"
+                    exit 1
+                fi
                 FIX_TO="$ARG1"
+            fi
+            if [[ "$fix_from_set" == true && -z "$FIX_FROM" ]] || [[ "$fix_to_set" == true && -z "$FIX_TO" ]]; then
+                log_error "Empty path argument for --fix"
+                exit 1
             fi
             ;;
         verify)
