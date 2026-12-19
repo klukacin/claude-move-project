@@ -237,7 +237,7 @@ path_dirname() {
         printf '%s\n' "$1"
         return
     fi
-    parent=$(dirname "$1")
+    parent=$(dirname -- "$1") || return 1
     if [[ "$PATH_ENCODING" == windows && "$parent" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:$ ]]; then
         parent="$parent/"
     fi
@@ -246,12 +246,14 @@ path_dirname() {
 
 get_absolute_path() {
     local resolved
-    resolved=$(resolve_absolute_path "$1")
+    resolved=$(resolve_absolute_path "$1") || return 1
     if [[ "$PATH_ENCODING" == windows ]]; then
-        windows_path "$resolved"
-    else
-        printf '%s\n' "$resolved"
+        resolved=$(windows_path "$resolved") || return 1
     fi
+    if [[ -z "$resolved" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$resolved"
 }
 
 # Convert path to Claude's encoded format: /path/to/my_dir.v2 -> -path-to-my-dir-v2
@@ -295,30 +297,42 @@ filesystem_pwd() {
 }
 
 # Resolve the shell filesystem path (macOS, Linux and Git Bash).
-# Recursively resolves paths even when destination doesn't exist
+# Recursively resolves paths even when destination doesn't exist. A relative
+# path that starts with "-" gets a "./" prefix first, so dirname, basename
+# and cd never read it as an option. Fails, printing nothing, on an empty
+# path or when a step fails.
 resolve_absolute_path() {
     local path="$1"
+    if [[ -z "$path" ]]; then
+        return 1
+    fi
+    if [[ "$path" == -* ]]; then
+        path="./$path"
+    fi
     if [[ -d "$path" ]]; then
-        (cd "$path" && filesystem_pwd)
+        (cd -- "$path" && filesystem_pwd)
     elif [[ -f "$path" ]]; then
-        local dir
-        dir=$(path_dirname "$path")
-        local resolved_dir
-        resolved_dir=$(cd "$dir" && filesystem_pwd)
-        printf '%s/%s\n' "${resolved_dir%/}" "$(basename "$path")"
+        local dir base resolved_dir
+        dir=$(path_dirname "$path") || return 1
+        base=$(basename -- "$path") || return 1
+        resolved_dir=$(cd -- "$dir" && filesystem_pwd) || return 1
+        printf '%s/%s\n' "${resolved_dir%/}" "$base"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
         local parent base resolved_parent candidate
-        parent=$(path_dirname "$path")
-        base=$(basename "$path")
+        parent=$(path_dirname "$path") || return 1
+        base=$(basename -- "$path") || return 1
         if [[ "$parent" == "$path" ]]; then
-            echo "$path"
+            printf '%s\n' "$path"
             return
         fi
         if [[ -d "$parent" ]]; then
-            resolved_parent=$(cd "$parent" && filesystem_pwd)
+            resolved_parent=$(cd -- "$parent" && filesystem_pwd) || return 1
         else
-            resolved_parent=$(resolve_absolute_path "$parent")
+            resolved_parent=$(resolve_absolute_path "$parent") || return 1
+        fi
+        if [[ -z "$resolved_parent" || -z "$base" ]]; then
+            return 1
         fi
         if [[ "$base" == "." ]]; then
             candidate="$resolved_parent"
@@ -326,7 +340,7 @@ resolve_absolute_path() {
             if [[ "$resolved_parent" == */ ]]; then
                 candidate="$resolved_parent"
             else
-                candidate=$(path_dirname "$resolved_parent")
+                candidate=$(path_dirname "$resolved_parent") || return 1
             fi
         elif [[ "$resolved_parent" == */ ]]; then
             candidate="$resolved_parent$base"
@@ -334,9 +348,9 @@ resolve_absolute_path() {
             candidate="$resolved_parent/$base"
         fi
         if [[ -d "$candidate" ]]; then
-            (cd "$candidate" && filesystem_pwd)
+            (cd -- "$candidate" && filesystem_pwd)
         else
-            echo "$candidate"
+            printf '%s\n' "$candidate"
         fi
     fi
 }
@@ -421,6 +435,17 @@ shell_quote() {
         printf '%s\n' "$1"
     else
         printf "'%s'\n" "$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")"
+    fi
+}
+
+# Quote a path for a printed command line, as shell_quote does. A relative
+# path that starts with "-" gets a "./" prefix, so cd and mkdir do not read
+# it as an option.
+shell_quote_path() {
+    if [[ "$1" == -* ]]; then
+        shell_quote "./$1"
+    else
+        shell_quote "$1"
     fi
 }
 
@@ -539,7 +564,7 @@ rewrite_paths_in_session_jsonls() {
 
         relative="${file#"$PROJECTS_DIR"/}"
         backup="$TRANSCRIPT_BACKUP_DIR/originals/$relative"
-        mkdir -p "$(dirname "$backup")"
+        mkdir -p "$(dirname -- "$backup")"
         cp -p "$file" "$backup"
         TRANSCRIPT_BACKUPS+=("$relative")
         log_verbose "Updating session transcript: $file"
@@ -749,7 +774,7 @@ build_history_plan() {
         if [[ ! -d "$folder" ]]; then
             continue
         fi
-        name=$(basename "$folder")
+        name=$(basename -- "$folder")
         if is_child_history_folder "$name" "$old_path" "$new_path"; then
             if [[ "$name" == "$old_encoded"* ]]; then
                 suffix="${name#"$old_encoded"}"
@@ -892,7 +917,7 @@ _merge_dir_contents() {
         if [[ ! -e "$entry" && ! -L "$entry" ]]; then
             continue
         fi
-        name=$(basename "$entry")
+        name=$(basename -- "$entry")
         if [[ -e "$dst/$name" || -L "$dst/$name" ]]; then
             if [[ -d "$entry" && ! -L "$entry" && -d "$dst/$name" && ! -L "$dst/$name" ]]; then
                 _merge_dir_contents "$entry" "$dst/$name"
@@ -915,13 +940,13 @@ _merge_dir_contents() {
 merge_history_folder() {
     local src="$1"
     local dst="$2"
-    log_info "Destination exists, merging contents: $(basename "$dst")"
+    log_info "Destination exists, merging contents: $(basename -- "$dst")"
     MERGE_COLLISIONS=0
     _merge_dir_contents "$src" "$dst"
     if [[ $MERGE_COLLISIONS -gt 0 ]]; then
         log_warn "Source folder not empty after merge ($MERGE_COLLISIONS colliding entries kept), review it before --prune: $src"
     else
-        log_success "Merged history folder: $(basename "$src")"
+        log_success "Merged history folder: $(basename -- "$src")"
     fi
 }
 
@@ -1307,7 +1332,7 @@ parse_args() {
         fi
         SOURCE="$ARG1"
         local source_basename
-        source_basename=$(basename "$ARG1")
+        source_basename=$(basename -- "$ARG1")
         DESTINATION="./$source_basename"
         return
     fi
@@ -1405,7 +1430,7 @@ validate_source_project() {
         log_error "Source directory does not exist: $SOURCE"
         exit 1
     fi
-    SOURCE_ABS=$(get_absolute_path "$SOURCE")
+    SOURCE_ABS=$(get_absolute_path "$SOURCE") || SOURCE_ABS=""
     log_verbose "Resolved source path: $SOURCE_ABS"
 
     # On case-insensitive filesystems (macOS APFS), `cd "$path" && pwd` preserves
@@ -1446,7 +1471,7 @@ validate_move() {
     # Handle mv-like behavior: if destination is an existing directory, move INTO it
     if [[ -d "$DESTINATION" ]]; then
         local source_basename
-        source_basename=$(basename "$SOURCE_ABS")
+        source_basename=$(basename -- "$SOURCE_ABS")
         DESTINATION="$DESTINATION/$source_basename"
         log_verbose "Destination is a directory, will move to: $DESTINATION"
     fi
@@ -1458,11 +1483,11 @@ validate_move() {
     raw_parent=$(path_dirname "$DESTINATION")
     if [[ ! -d "$raw_parent" && "$PARENTS" != true ]]; then
         log_error "Destination parent directory does not exist: $raw_parent"
-        echo "Create it first with: mkdir -p $(shell_quote "$raw_parent")"
+        echo "Create it first with: mkdir -p $(shell_quote_path "$raw_parent")"
         echo "Or use -p/--parents to create automatically"
         exit 1
     fi
-    DEST_ABS=$(get_absolute_path "$DESTINATION")
+    DEST_ABS=$(get_absolute_path "$DESTINATION") || DEST_ABS=""
     log_verbose "Resolved destination path: $DEST_ABS"
 
     # Validate destination path is absolute
@@ -1530,7 +1555,7 @@ validate_pack() {
     # Generate default archive path if not provided
     if [[ -z "$ARCHIVE_PATH" ]]; then
         local project_name
-        project_name=$(basename "$SOURCE_ABS")
+        project_name=$(basename -- "$SOURCE_ABS")
         ARCHIVE_PATH="$(pwd)/${project_name}.claudepack"
     fi
 
@@ -1544,10 +1569,13 @@ validate_pack() {
     archive_parent=$(path_dirname "$ARCHIVE_PATH")
     if [[ ! -d "$archive_parent" ]]; then
         log_error "Archive parent directory does not exist: $archive_parent"
-        echo "Create it first with: mkdir -p $(shell_quote "$archive_parent")"
+        echo "Create it first with: mkdir -p $(shell_quote_path "$archive_parent")"
         exit 1
     fi
-    ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH")
+    if ! ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH") || ! is_absolute_path "$ARCHIVE_PATH"; then
+        log_error "Failed to resolve archive path"
+        exit 1
+    fi
     log_verbose "Archive path: $ARCHIVE_PATH"
 
     # Check archive doesn't already exist (unless force)
@@ -1600,12 +1628,12 @@ validate_unpack() {
             fi
         else
             log_error "Destination parent directory does not exist: $dest_parent"
-            echo "Create it first with: mkdir -p $(shell_quote "$dest_parent")"
+            echo "Create it first with: mkdir -p $(shell_quote_path "$dest_parent")"
             echo "Or use -p/--parents to create automatically"
             exit 1
         fi
     fi
-    DEST_ABS=$(get_absolute_path "$DESTINATION")
+    DEST_ABS=$(get_absolute_path "$DESTINATION") || DEST_ABS=""
     log_verbose "Resolved destination path: $DEST_ABS"
 
     # Validate destination path is absolute
@@ -1639,6 +1667,17 @@ validate_info() {
     validate_source_project
 }
 
+# Resolve a --fix path to an absolute path, or fail with an error, so a
+# failed resolution never turns into the working directory or an empty path.
+resolve_fix_path() {
+    local resolved
+    if ! resolved=$(get_absolute_path "$1") || ! is_absolute_path "$resolved"; then
+        log_error "Failed to resolve path: $1"
+        return 1
+    fi
+    printf '%s\n' "$resolved"
+}
+
 # Validate inputs for fix operation
 validate_fix() {
     # --fix with --from/--to: validate both exist/don't exist
@@ -1653,15 +1692,15 @@ validate_fix() {
             log_error "Destination path does not exist: $FIX_TO"
             exit 1
         fi
-        FIX_FROM=$(get_absolute_path "$FIX_FROM")
-        FIX_TO=$(get_absolute_path "$FIX_TO")
+        FIX_FROM=$(resolve_fix_path "$FIX_FROM") || exit 1
+        FIX_TO=$(resolve_fix_path "$FIX_TO") || exit 1
     elif [[ -n "$FIX_TO" ]]; then
         # Single path: project's new location, auto-detect old
         if [[ ! -d "$FIX_TO" ]]; then
             log_error "Path does not exist: $FIX_TO"
             exit 1
         fi
-        FIX_TO=$(get_absolute_path "$FIX_TO")
+        FIX_TO=$(resolve_fix_path "$FIX_TO") || exit 1
     fi
     # No args: full auto-detect mode — validated during execute
 }
@@ -2036,7 +2075,7 @@ execute_move() {
     log_success "Migration complete!"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $(shell_quote "$DEST_ABS") && claude --continue"
+    echo "  cd $(shell_quote_path "$DEST_ABS") && claude --continue"
 }
 
 # Execute remove operation
@@ -2116,7 +2155,7 @@ execute_pack() {
     # Step 4: Create manifest
     log_info "Creating manifest..."
     local project_name
-    project_name=$(basename "$SOURCE_ABS")
+    project_name=$(basename -- "$SOURCE_ABS")
     cat > "$TEMP_DIR/manifest.json" << EOF
 {
   "version": "$VERSION",
@@ -2151,7 +2190,7 @@ EOF
     echo "Size: $archive_size"
     echo ""
     echo "To unpack on another machine:"
-    echo "  clamp --unpack $(shell_quote "$ARCHIVE_PATH") <destination>"
+    echo "  clamp --unpack $(shell_quote_path "$ARCHIVE_PATH") <destination>"
 }
 
 # Execute unpack operation
@@ -2237,7 +2276,7 @@ execute_unpack() {
     echo "Project restored to: $DEST_ABS"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $(shell_quote "$DEST_ABS") && claude --continue"
+    echo "  cd $(shell_quote_path "$DEST_ABS") && claude --continue"
 }
 
 # Get last modified time of a file in human-readable format
@@ -2332,7 +2371,7 @@ execute_list() {
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
+            encoded=$(basename -- "$session_dir")
             if ! _list_has "$known_encoded" "$encoded"; then
                 local label="(orphaned session: $encoded)"
                 projects="${projects}${projects:+$'\n'}${label}"
@@ -2491,7 +2530,7 @@ execute_verify() {
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
+            encoded=$(basename -- "$session_dir")
             # A session folder is orphaned if no project in history encodes to it
             # AND no project directory on disk encodes to it
             local has_match=false
@@ -2577,7 +2616,7 @@ execute_prune() {
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
+            encoded=$(basename -- "$session_dir")
             if ! _list_has "$known_encoded" "$encoded"; then
                 orphaned="${orphaned}${orphaned:+$'\n'}${encoded}"
                 ((orphaned_count++)) || true
@@ -2862,14 +2901,14 @@ execute_fix_explicit() {
     log_success "Fix complete!"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $(shell_quote "$new_path") && claude --continue"
+    echo "  cd $(shell_quote_path "$new_path") && claude --continue"
 }
 
 # Fix with auto-detected old path from a new path
 execute_fix_detect_old() {
     local new_path="$1"
     local new_name
-    new_name=$(basename "$new_path")
+    new_name=$(basename -- "$new_path")
 
     log_info "Looking for broken references that match: $new_name"
     echo ""
@@ -2887,7 +2926,7 @@ execute_fix_detect_old() {
                 [[ -z "$proj_path" ]] && continue
                 if [[ ! -d "$proj_path" ]]; then
                     local old_name
-                    old_name=$(basename "$proj_path")
+                    old_name=$(basename -- "$proj_path")
                     if [[ "$old_name" == "$new_name" ]] && ! _list_has "$seen" "$proj_path"; then
                         candidates="${candidates}${candidates:+$'\n'}${proj_path}"
                         seen="${seen}${seen:+$'\n'}${proj_path}"
@@ -2900,7 +2939,7 @@ execute_fix_detect_old() {
 
     if [[ $candidate_count -eq 0 ]]; then
         log_warn "No broken references found matching '$new_name'"
-        echo "Try: clamp --fix --from <old-path> --to $(shell_quote "$new_path")"
+        echo "Try: clamp --fix --from <old-path> --to $(shell_quote_path "$new_path")"
         return 1
     elif [[ $candidate_count -eq 1 ]]; then
         local first_candidate
@@ -2971,7 +3010,7 @@ execute_fix_auto() {
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
+            encoded=$(basename -- "$session_dir")
             # Only flag as orphaned if no history entry maps to this folder
             if ! _list_has "$known_encoded" "$encoded" && ! _list_has "$seen" "(orphaned:$encoded)"; then
                 seen="${seen}${seen:+$'\n'}(orphaned:$encoded)"
@@ -2994,7 +3033,7 @@ execute_fix_auto() {
     while IFS= read -r bp <&3; do
         [[ -z "$bp" ]] && continue
         local bp_name
-        bp_name=$(basename "$bp")
+        bp_name=$(basename -- "$bp")
         printf '  %b %s\n' "${RED}✗${NC}" "$bp"
 
         # Try to find the project by name on disk using common locations
@@ -3030,7 +3069,7 @@ execute_fix_auto() {
 
         if [[ $match_count -eq 0 ]]; then
             echo "    No matching directory found. Use:"
-            echo "    clamp --fix --from $(shell_quote "$bp") --to <new-path>"
+            echo "    clamp --fix --from $(shell_quote_path "$bp") --to <new-path>"
         elif [[ $match_count -eq 1 ]]; then
             local single_match
             single_match=$(echo "$matches" | head -1)
@@ -3127,7 +3166,10 @@ main() {
     fi
     parse_args "$@"
     if [[ "$PATH_ENCODING" == windows ]]; then
-        CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")")
+        if ! CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")"); then
+            log_error "Failed to resolve the Claude config directory"
+            exit 1
+        fi
         PROJECTS_DIR="$CLAUDE_DIR/projects"
         HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
     fi
