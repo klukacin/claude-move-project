@@ -2095,7 +2095,7 @@ assert_output_has() {
     local output="$1"
     local needle="$2"
     local msg="$3"
-    if ! printf '%s\n' "$output" | grep -qF -- "$needle"; then
+    if ! grep -qF -- "$needle" <<< "$output"; then
         echo "  Assertion failed: $msg"
         printf '%s\n' "$output" | sed 's/^/    /'
         return 1
@@ -2186,7 +2186,7 @@ test_move_case_alias_child_overlaps_child() {
     local before output
     before=$(snapshot_tree "$MOCK_CLAUDE_DIR")
     output=$("$SCRIPT" "$TEST_DIR/proj" "$TEST_DIR/proj-V2" --dry-run 2>&1)
-    if printf '%s\n' "$output" | grep -q "will be merged"; then
+    if grep -q "will be merged" <<< "$output"; then
         echo "  Assertion failed: preview must not report a merge into a moving folder"
         printf '%s\n' "$output" | sed 's/^/    /'
         return 1
@@ -3174,7 +3174,7 @@ assert_output_line() {
         echo "    Expected line contains a newline: $line"
         return 1
     fi
-    if ! printf '%s\n' "$output" | sed -e "s/$(printf '\033')\\[[0-9;]*m//g" -e 's/^ *//' | grep -qFx -- "$line"; then
+    if ! grep -qFx -- "$line" <<< "$(printf '%s\n' "$output" | sed -e "s/$(printf '\033')\\[[0-9;]*m//g" -e 's/^ *//')"; then
         echo "  Assertion failed: $msg"
         echo "    Missing line: $line"
         printf '%s\n' "$output" | sed 's/^/    /'
@@ -3349,7 +3349,7 @@ test_fix_from_dash_leading_relative_missing() {
     assert_output_line "$output" "[INFO] Fixing: $old → $dest" \
         'The dry run must resolve the relative source under the working directory' || return 1
     assert_output_line "$output" 'History entries to update: 1' 'The dry run must plan exactly one entry' || return 1
-    if printf '%s\n' "$output" | grep -qE 'dirname|basename|option'; then
+    if grep -qE 'dirname|basename|option' <<< "$output"; then
         echo '  Assertion failed: path utilities must not see the name as an option'
         printf '%s\n' "$output" | sed 's/^/    /'
         return 1
@@ -3435,7 +3435,7 @@ test_prune_keeps_option_like_encoded_sessions() {
 
     output=$("$SCRIPT" --list) || return 1
     for n in n e ne; do
-        if printf '%s\n' "$output" | grep -qF -- "(orphaned session: -$n)"; then
+        if grep -qF -- "(orphaned session: -$n)" <<< "$output"; then
             echo "  Assertion failed: --list must not call -$n orphaned"
             return 1
         fi
@@ -3444,7 +3444,7 @@ test_prune_keeps_option_like_encoded_sessions() {
     output=$("$SCRIPT" --prune --dry-run) || return 1
     assert_output_has "$output" "$projects/-orphan-folder/" 'The real orphan should be listed' || return 1
     for n in n e ne; do
-        if printf '%s\n' "$output" | grep -qF -- "$projects/-$n/"; then
+        if grep -qF -- "$projects/-$n/" <<< "$output"; then
             echo "  Assertion failed: --prune --dry-run must not list indexed -$n"
             printf '%s\n' "$output" | sed 's/^/    /'
             return 1
@@ -3513,7 +3513,7 @@ test_spaces_list_verify_prune() {
     assert_output_has "$output" "Total: 4 projects (3 healthy, 1 broken)" 'Only the orphan may be broken' || return 1
     for p in "$I11_DEMO" "$I11_WORKTREE" "$I11_APP"; do
         assert_output_line "$output" "● $p" "Healthy project must be listed without (missing): $p" || return 1
-        if printf '%s\n' "$output" | grep -qF -- "orphaned session: $(encode_path "$p")"; then
+        if grep -qF -- "orphaned session: $(encode_path "$p")" <<< "$output"; then
             echo "  Assertion failed: healthy session folder listed as orphaned: $p"
             return 1
         fi
@@ -3746,6 +3746,196 @@ test_win_spaces_list_verify_prune_fix() {
 }
 
 # ============================================================================
+# Issue #11 QA v2: large known lists, empty operands, missing history
+# ============================================================================
+
+# Assert that command output does not contain a fixed string
+assert_not_contains_text() {
+    local output="$1"
+    local needle="$2"
+    local msg="$3"
+    if grep -qF -- "$needle" <<< "$output"; then
+        echo "  Assertion failed: $msg"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+# Print every path under $1, with size and checksum for files, so a second
+# snapshot shows any write, rename, deletion or new backup file.
+tree_snapshot() {
+    (
+        cd "$1" || exit 1
+        find . -print | LC_ALL=C sort | while IFS= read -r entry; do
+            if [[ -f "$entry" ]]; then
+                printf '%s %s\n' "$entry" "$(cksum < "$entry")"
+            else
+                printf '%s\n' "$entry"
+            fi
+        done
+    )
+}
+
+# Bug: _list_has piped the known-encoding list into grep -q. With a list
+# larger than a pipe buffer, grep exits at an early match, the writer gets
+# SIGPIPE and pipefail turns the match into a failure, so --prune -f took
+# every indexed session folder for an orphan and deleted it.
+test_prune_large_known_list_keeps_indexed_sessions() {
+    local n output projects="$MOCK_CLAUDE_DIR/projects" early_enc
+    early_enc=$(encode_path '/a/My App')
+    create_mock_history_folder "$early_enc" '/a/My App'
+    for n in n e ne; do
+        create_mock_history_folder "-$n" "/$n"
+    done
+    # 1,200 distinct projects that sort after the early matches push the
+    # encoded list well past any pipe buffer (about 160 KB).
+    awk 'BEGIN {
+        for (i = 0; i < 1200; i++)
+            printf "{\"project\":\"/z/Some long project folder with spaces/development workspace/long name/feature name/apps/test fixtures/packages/another component/%04d\",\"session\":\"s\"}\n", i
+    }' >> "$MOCK_CLAUDE_DIR/history.jsonl"
+    mkdir -p "$projects/-orphan"
+    echo '{"type":"session"}' > "$projects/-orphan/s.jsonl"
+
+    output=$("$SCRIPT" --list 2>&1) || { printf '%s\n' "$output" | tail -5 | sed 's/^/    /'; return 1; }
+    assert_output_has "$output" '(orphaned session: -orphan)' '--list must report the real orphan' || return 1
+    for n in "$early_enc" -n -e -ne; do
+        if grep -qF -- "(orphaned session: $n)" <<< "$output"; then
+            echo "  Assertion failed: --list must not call indexed $n orphaned"
+            return 1
+        fi
+    done
+
+    output=$("$SCRIPT" --verify 2>&1) || { printf '%s\n' "$output" | tail -5 | sed 's/^/    /'; return 1; }
+    assert_output_has "$output" 'Found 1 orphaned session folder(s):' '--verify must find exactly one orphan' || return 1
+    assert_output_has "$output" "$projects/-orphan (" '--verify must name the real orphan' || return 1
+
+    output=$("$SCRIPT" --prune --dry-run 2>&1) || return 1
+    assert_output_has "$output" 'Would remove 1 orphaned session folder(s).' \
+        '--prune --dry-run must plan exactly one removal' || return 1
+    assert_output_has "$output" "$projects/-orphan/" 'The real orphan should be listed' || return 1
+    assert_not_contains_text "$output" 'Broken pipe' 'The lookup must not write into a closed pipe' || return 1
+
+    output=$("$SCRIPT" --prune -f 2>&1) || { printf '%s\n' "$output" | tail -5 | sed 's/^/    /'; return 1; }
+    for n in "$early_enc" -n -e -ne; do
+        assert_exists "$projects/$n/session1.jsonl" "--prune -f must keep the indexed $n session" || return 1
+    done
+    assert_not_exists "$projects/-orphan" 'The real orphan should be pruned'
+}
+
+# A membership lookup that fails (any status but 0 or 1) must stop list,
+# verify, prune and automatic fix rather than count the folder an orphan.
+test_known_list_lookup_error_fails_closed() {
+    local op before projects="$MOCK_CLAUDE_DIR/projects"
+    create_mock_history_folder -n /n
+    mkdir -p "$projects/-orphan"
+    echo '{"type":"session"}' > "$projects/-orphan/s.jsonl"
+    before=$(tree_snapshot "$MOCK_CLAUDE_DIR") || return 1
+    for op in --list --verify --prune --fix; do
+        if (
+            unset -f encode_path to_history_form from_history_form get_absolute_path is_absolute_path
+            # shellcheck source=clamp
+            source "$SCRIPT"
+            _list_has() { return 2; }
+            main "$op" -f
+        ) >/dev/null 2>&1; then
+            echo "  Assertion failed: $op must fail when a known-list lookup fails"
+            return 1
+        fi
+        assert_same_snapshot "$before" "$(tree_snapshot "$MOCK_CLAUDE_DIR")" \
+            "$op must not change anything after a failed lookup" || return 1
+    done
+}
+
+# Bug: an empty --from/--to/--fix operand, or --from without --to, fell back
+# to automatic repair and rewrote unrelated projects.
+test_fix_rejects_empty_or_partial_operands() {
+    local name mode flag output before expected history="$MOCK_CLAUDE_DIR/history.jsonl"
+    for name in 'My App' other; do
+        create_mock_history_folder "$(encode_path "$TEST_DIR/old/$name")" "$TEST_DIR/old/$name"
+        mkdir -p "$TEST_DIR/new/$name"
+    done
+    cd "$TEST_DIR" || return 1
+    before=$(tree_snapshot "$MOCK_CLAUDE_DIR") || return 1
+    for mode in blank_to from_only blank_fix blank_from blank_to_only; do
+        case "$mode" in
+            blank_to) set -- --from 'old/My App' --to '' ;;
+            from_only) set -- --from 'old/My App' ;;
+            blank_fix) set -- '' ;;
+            blank_from) set -- --from '' --to 'new/My App' ;;
+            blank_to_only) set -- --to '' ;;
+        esac
+        for flag in --dry-run -f; do
+            if output=$("$SCRIPT" --fix "$@" "$flag" 2>&1); then
+                echo "  Assertion failed: --fix $mode $flag must fail"
+                printf '%s\n' "$output" | sed 's/^/    /'
+                return 1
+            fi
+            assert_not_contains_text "$output" 'Scanning for broken' "--fix $mode $flag must not start automatic repair" || return 1
+            assert_not_contains_text "$output" 'Fixing:' "--fix $mode $flag must not plan a fix" || return 1
+            assert_same_snapshot "$before" "$(tree_snapshot "$MOCK_CLAUDE_DIR")" \
+                "--fix $mode $flag must not change history or sessions" || return 1
+        done
+    done
+
+    # The documented modes still work: one destination, then no operands.
+    output=$("$SCRIPT" --fix 'new/My App' -f 2>&1) || { printf '%s\n' "$output" | sed 's/^/    /'; return 1; }
+    expected=$(printf '{"project":"%s","session":"session1"}\n' "$TEST_DIR/new/My App" "$TEST_DIR/old/other")
+    assert_same_snapshot "$expected" "$(cat "$history")" \
+        'Single-destination mode must fix only the named project' || return 1
+    output=$("$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output" | sed 's/^/    /'; return 1; }
+    expected=$(printf '{"project":"%s","session":"session1"}\n' "$TEST_DIR/new/My App" "$TEST_DIR/new/other")
+    assert_same_snapshot "$expected" "$(cat "$history")" \
+        'Automatic mode must still fix the remaining project'
+}
+
+# Empty path arguments are refused before anything is read or written.
+test_empty_path_arguments_rejected() {
+    local mode output before
+    create_mock_project "$TEST_DIR/src"
+    "$SCRIPT" --pack "$TEST_DIR/src" "$TEST_DIR/src.claudepack" -f >/dev/null 2>&1 || return 1
+    cd "$TEST_DIR" || return 1
+    before=$(tree_snapshot "$TEST_DIR") || return 1
+    for mode in move_src move_dest remove pack_src pack_archive unpack_archive unpack_dest info here; do
+        case "$mode" in
+            move_src) set -- '' dest ;;
+            move_dest) set -- src '' ;;
+            remove) set -- --remove '' ;;
+            pack_src) set -- --pack '' ;;
+            pack_archive) set -- --pack src '' ;;
+            unpack_archive) set -- --unpack '' dest ;;
+            unpack_dest) set -- --unpack src.claudepack '' ;;
+            info) set -- --info '' ;;
+            here) set -- --here '' ;;
+        esac
+        if output=$("$SCRIPT" "$@" -f 2>&1); then
+            echo "  Assertion failed: $mode with an empty path must fail"
+            printf '%s\n' "$output" | sed 's/^/    /'
+            return 1
+        fi
+        assert_output_has "$output" 'Empty path argument' "$mode must name the empty argument" || return 1
+        assert_same_snapshot "$before" "$(tree_snapshot "$TEST_DIR")" \
+            "$mode with an empty path must not change anything" || return 1
+    done
+}
+
+# Bug: automatic --fix read an unset variable when history.jsonl was absent.
+test_fix_auto_without_history_file() {
+    local output projects="$MOCK_CLAUDE_DIR/projects"
+    rm -f "$MOCK_CLAUDE_DIR/history.jsonl"
+    output=$("$SCRIPT" --fix --dry-run 2>&1) || { printf '%s\n' "$output" | sed 's/^/    /'; return 1; }
+    assert_output_has "$output" 'No broken references found' 'An empty setup has nothing to fix' || return 1
+    output=$("$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output" | sed 's/^/    /'; return 1; }
+    assert_not_contains_text "$output" 'unbound variable' 'No variable may be unset' || return 1
+
+    mkdir -p "$projects/-orphan"
+    echo '{"type":"session"}' > "$projects/-orphan/s.jsonl"
+    output=$("$SCRIPT" --fix --dry-run 2>&1) || { printf '%s\n' "$output" | sed 's/^/    /'; return 1; }
+    assert_output_has "$output" "(orphaned session: $projects/-orphan)" 'The session folder should be reported' || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/history.jsonl" 'A dry run must not create history.jsonl' || return 1
+    assert_exists "$projects/-orphan/s.jsonl" 'A dry run must not remove sessions'
+}
+
+# ============================================================================
 # MAIN
 # ============================================================================
 
@@ -3929,6 +4119,12 @@ main() {
         test_spaces_move_rolls_back_transcript_edits
         test_spaces_fix_rolls_back_transcript_edits
         test_win_spaces_list_verify_prune_fix
+        # Issue #11 QA v2: large known lists, empty operands, missing history
+        test_prune_large_known_list_keeps_indexed_sessions
+        test_known_list_lookup_error_fails_closed
+        test_fix_rejects_empty_or_partial_operands
+        test_empty_path_arguments_rejected
+        test_fix_auto_without_history_file
     )
 
     # Run specific test or all tests
