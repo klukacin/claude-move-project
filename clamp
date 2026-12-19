@@ -13,13 +13,9 @@
 set -euo pipefail
 
 VERSION="1.4.2"
-if [[ -z "${CLAUDE_CONFIG_DIR:-}" && -z "${HOME:-}" ]]; then
-    echo "Set CLAUDE_CONFIG_DIR or HOME to locate Claude Code data." >&2
-    exit 1
-fi
-CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-PROJECTS_DIR="$CLAUDE_DIR/projects"
-HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-${HOME:+${HOME}/.claude}}"
+PROJECTS_DIR="${CLAUDE_DIR:+$CLAUDE_DIR/projects}"
+HISTORY_FILE="${CLAUDE_DIR:+$CLAUDE_DIR/history.jsonl}"
 
 # Operation mode: move (default), remove, pack, unpack, list, fix, verify, prune, info
 OPERATION="move"
@@ -2908,13 +2904,15 @@ execute_fix_detect_old() {
             log_info "Using first match (--force)"
             execute_fix_explicit "$first_candidate" "$new_path"
         else
-            read -p "Select which to fix (1-$candidate_count): " -r
-            if ! valid_selection "$REPLY" "$candidate_count"; then
+            local choice=""
+            read -p "Select which to fix (1-$candidate_count): " -r choice || true
+            choice=$(printf '%s' "$choice" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            if ! valid_selection "$choice" "$candidate_count"; then
                 log_error "Invalid selection"
                 return 1
             fi
             local selected
-            selected=$(echo "$candidates" | sed -n "${REPLY}p")
+            selected=$(echo "$candidates" | sed -n "${choice}p")
             execute_fix_explicit "$selected" "$new_path"
         fi
     fi
@@ -3062,14 +3060,16 @@ execute_fix_auto() {
                 ((i++)) || true
             done <<< "$matches"
             if [[ "$DRY_RUN" != true && "$FORCE" != true ]]; then
-                read -p "    Select match (1-$match_count, or Enter to skip): " -r
-                if [[ -n "$REPLY" ]]; then
-                    if ! valid_selection "$REPLY" "$match_count"; then
+                local choice=""
+                read -p "    Select match (1-$match_count, or Enter to skip): " -r choice || true
+                choice=$(printf '%s' "$choice" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+                if [[ -n "$choice" ]]; then
+                    if ! valid_selection "$choice" "$match_count"; then
                         log_error "Invalid selection"
                         return 1
                     fi
                     local selected
-                    selected=$(echo "$matches" | sed -n "${REPLY}p")
+                    selected=$(echo "$matches" | sed -n "${choice}p")
                     if [[ -n "$selected" ]]; then
                         execute_fix_explicit "$bp" "$selected" true
                         ((fixed++)) || true
@@ -3129,6 +3129,10 @@ main() {
         exit 0
     fi
     parse_args "$@"
+    if [[ -z "$CLAUDE_DIR" ]]; then
+        echo "Set CLAUDE_CONFIG_DIR or HOME to locate Claude Code data." >&2
+        exit 1
+    fi
     if [[ "$PATH_ENCODING" == windows ]]; then
         CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")")
         PROJECTS_DIR="$CLAUDE_DIR/projects"

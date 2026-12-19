@@ -839,7 +839,19 @@ test_fix_invalid_selection() {
         return 1
     fi
     assert_not_contains "$output" "unbound variable" || return 1
-    assert_contains "$output" "Invalid selection"
+    assert_contains "$output" "Invalid selection" || return 1
+
+    # EOF must print Invalid selection instead of exiting silently
+    if "$SCRIPT" --fix "$TEST_DIR/app" < /dev/null > "$output" 2>&1; then
+        return 1
+    fi
+    assert_contains "$output" "Invalid selection" || return 1
+
+    # Surrounding spaces around a valid choice should still select that entry
+    printf ' 2 \ny\n' | "$SCRIPT" --fix "$TEST_DIR/app" > "$output" 2>&1 || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/a/app" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/b/app" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/app"
 }
 
 test_fix_auto_invalid_selection() {
@@ -853,6 +865,11 @@ test_fix_auto_invalid_selection() {
 }
 
 test_missing_config_location() {
+    (unset HOME CLAUDE_CONFIG_DIR; "$SCRIPT" --help) > "$TEST_DIR/output" 2>&1 || return 1
+    assert_contains "$TEST_DIR/output" "Usage:" || return 1
+    (unset HOME CLAUDE_CONFIG_DIR; "$SCRIPT" --version) > "$TEST_DIR/output" 2>&1 || return 1
+    assert_contains "$TEST_DIR/output" "clamp v" || return 1
+
     if (unset HOME CLAUDE_CONFIG_DIR; "$SCRIPT" --list) > "$TEST_DIR/output" 2>&1; then
         return 1
     fi
