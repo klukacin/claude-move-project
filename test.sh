@@ -2839,15 +2839,19 @@ test_fix_auto_reads_piped_answers() {
 # Produce a transcript with lookalikes, escaped quotes, and a memory path.
 transcript_fixture() {
     local path="$1" prior="$2" encoded="$3" prior_encoded="$4"
-    printf '{"cwd":"%s","file_path":"%s/file","hyphen":"%s-other","long":"%slication","prefix":"/other%s","nonAsciiPrefix":"/mnt/café%s/x","tildePrefix":"/backup~%s/x","parenPrefix":"/Volumes/Backup (1)%s/x","memory":"/config/projects/%s/memory","encodedText":"%s","memorySibling":"/config/projects/%s-other/memory","quoted":"say \\"%s\\""}\n' \
-        "$(json_esc "$path")" "$(json_esc "$path")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
+    printf '{"cwd":"%s","file_path":"%s/file","spacedFile":"%s/src/file with spaces.txt","hyphen":"%s-other","long":"%slication","spaceSibling":"%s 2/x","dotSibling":"%s.bak/x","underscoreSibling":"%s_old/x","prefix":"/other%s","nonAsciiPrefix":"/mnt/café%s/x","tildePrefix":"/backup~%s/x","parenPrefix":"/Volumes/Backup (1)%s/x","memory":"/config/projects/%s/memory","encodedText":"%s","memorySibling":"/config/projects/%s-other/memory","quoted":"say \\"%s\\""}\n' \
+        "$(json_esc "$path")" "$(json_esc "$path")" "$(json_esc "$path")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
+        "$(json_esc "$prior")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
         "$(json_esc "$prior")" "$(json_esc "$prior")" "$(json_esc "$prior")" "$(json_esc "$prior")" \
         "$encoded" "$prior_encoded" "$prior_encoded" "$(json_esc "$path")"
 }
 
+# Optional arguments name the old project, the new project and the archive
+# (relative to $TEST_DIR), so the same checks run on paths with spaces.
 run_anchored_transcript_test() {
     local operation="$1"
-    local old="$TEST_DIR/app" new="$TEST_DIR/new & [v2]" old_encoded new_encoded old_session new_session output
+    local old="$TEST_DIR/${2:-app}" new="$TEST_DIR/${3:-new & [v2]}" archive="$TEST_DIR/${4:-app.claudepack}"
+    local old_encoded new_encoded old_session new_session output
     create_mock_project "$old"
     old_encoded=$(encode_path "$old")
     new_encoded=$(encode_path "$new")
@@ -2868,8 +2872,8 @@ run_anchored_transcript_test() {
             args=(--fix --from "$old" --to "$new")
             ;;
         unpack)
-            "$SCRIPT" --pack "$old" "$TEST_DIR/app.claudepack" -f || return 1
-            args=(--unpack "$TEST_DIR/app.claudepack" "$new")
+            "$SCRIPT" --pack "$old" "$archive" -f || return 1
+            args=(--unpack "$archive" "$new")
             ;;
     esac
     output=$("$SCRIPT" "${args[@]}" --dry-run) || return 1
@@ -2908,9 +2912,10 @@ test_move_rewrites_nested_transcripts() {
     assert_valid_jsonl "$nested"
 }
 
+# Optional arguments name the old and new project (relative to $TEST_DIR).
 run_transcript_rollback_test() {
     local operation="$1"
-    local old="$TEST_DIR/src" new="$TEST_DIR/dest" old_encoded new_encoded before before_project failbin output
+    local old="$TEST_DIR/${2:-src}" new="$TEST_DIR/${3:-dest}" old_encoded new_encoded before before_project failbin output
     mkdir -p "$old/sub"
     old_encoded=$(encode_path "$old")
     new_encoded=$(encode_path "$new")
@@ -3069,6 +3074,299 @@ test_move_rewrites_overlapping_memory_paths_once() {
     assert_contains "$transcript" "\"root\":\"/config/projects/$child_enc/memory\"" || return 1
     assert_contains "$transcript" "\"child\":\"/config/projects/$new_child_enc/memory\"" || return 1
     assert_valid_jsonl "$transcript"
+}
+
+# ============================================================================
+# ISSUE #11: SPACES, UNDERSCORES AND DOTS IN PATHS
+# ============================================================================
+
+# Fixture paths from Issue #11 and its comments: spaces in parents and
+# basenames, consecutive spaces, underscores, dots and .claude/worktrees.
+issue11_paths() {
+    I11_DEMO="$TEST_DIR/Documents/My Project/demo"
+    I11_WORKTREE="$I11_DEMO/.claude/worktrees/my feature"
+    I11_APP="$TEST_DIR/My  Projects/My_App.v1/sub dir"
+}
+
+
+# Assert that output $1 has a line equal to $2 once colors and leading
+# spaces are removed.
+assert_output_line() {
+    local output="$1"
+    local line="$2"
+    local msg="$3"
+    if ! printf '%s\n' "$output" | sed -e "s/$(printf '\033')\\[[0-9;]*m//g" -e 's/^ *//' | grep -qFx -- "$line"; then
+        echo "  Assertion failed: $msg"
+        echo "    Missing line: $line"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+
+
+
+
+
+test_encode_path_issue11_examples() {
+    local encoding
+    for encoding in posix windows; do
+        PATH_ENCODING=$encoding
+        assert_eq "$(clamp_helper encode_path '/Users/me/Documents/My Project/demo')" \
+            '-Users-me-Documents-My-Project-demo' || return 1
+        assert_eq "$(clamp_helper encode_path '/work/My  Projects/My_App.v1/sub dir/.claude/worktrees/my feature')" \
+            '-work-My--Projects-My-App-v1-sub-dir--claude-worktrees-my-feature' || return 1
+    done
+    assert_eq "$(clamp_helper encode_path 'C:\Users\My Name\My Project')" 'C--Users-My-Name-My-Project' || return 1
+    assert_eq "$(clamp_helper encode_path 'C:\Users\My  Name\My_App.v1\sub dir')" 'C--Users-My--Name-My-App-v1-sub-dir'
+}
+
+# Healthy projects with spaces, underscores and dots are listed as healthy,
+# pass --verify and survive --prune; a real orphan is reported and pruned.
+test_spaces_list_verify_prune() {
+    issue11_paths
+    create_mock_project "$I11_DEMO"
+    create_mock_project "$I11_WORKTREE"
+    create_mock_project "$I11_APP"
+    local orphan p output
+    orphan=$(encode_path "$TEST_DIR/Gone Project/x_y.z")
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$orphan"
+    echo '{}' > "$MOCK_CLAUDE_DIR/projects/$orphan/s.jsonl"
+
+    output=$("$SCRIPT" --list) || return 1
+    assert_output_has "$output" "Total: 4 projects (3 healthy, 1 broken)" 'Only the orphan may be broken' || return 1
+    for p in "$I11_DEMO" "$I11_WORKTREE" "$I11_APP"; do
+        assert_output_line "$output" "● $p" "Healthy project must be listed without (missing): $p" || return 1
+        if printf '%s\n' "$output" | grep -qF -- "orphaned session: $(encode_path "$p")"; then
+            echo "  Assertion failed: healthy session folder listed as orphaned: $p"
+            return 1
+        fi
+    done
+    assert_output_has "$output" "(orphaned session: $orphan)" 'The real orphan must be listed' || return 1
+
+    "$SCRIPT" --list --json > "$TEST_DIR/list.json" || return 1
+    assert_valid_json "$TEST_DIR/list.json" || return 1
+    for p in "$I11_DEMO" "$I11_WORKTREE" "$I11_APP"; do
+        assert_contains "$TEST_DIR/list.json" "{\"path\":\"$(json_esc "$p")\",\"exists\":true,\"sessions\":1," || return 1
+    done
+
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_has "$output" 'All history references are valid' 'Space paths are valid references' || return 1
+    assert_output_has "$output" 'Found 1 orphaned session folder(s)' 'Only the real orphan is orphaned' || return 1
+    assert_output_has "$output" 'All projects have matching session folders' 'Space paths have session folders' || return 1
+    assert_output_has "$output" 'Found 1 issue(s).' 'Exactly one issue' || return 1
+
+    output=$("$SCRIPT" --prune --dry-run) || return 1
+    assert_output_has "$output" 'Found 1 orphaned session folder(s)' 'Prune dry run must find only the orphan' || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$orphan" || return 1
+    "$SCRIPT" --prune -f > /dev/null || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$orphan" 'The orphan must be pruned' || return 1
+    for p in "$I11_DEMO" "$I11_WORKTREE" "$I11_APP"; do
+        assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$p")/session1.jsonl" "Prune must keep: $p" || return 1
+    done
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_has "$output" 'All checks passed! No issues found.' 'Healthy space paths give 0 issues' || return 1
+
+    mv "$I11_DEMO" "$TEST_DIR/Documents/My Project/demo moved"
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_has "$output" 'Found 2 broken history reference(s)' 'The moved project and its worktree are broken' || return 1
+    assert_output_line "$output" "✗ $I11_DEMO" 'The broken path is printed exactly' || return 1
+    assert_output_line "$output" "✗ $I11_WORKTREE" 'The broken worktree path is printed exactly' || return 1
+    output=$("$SCRIPT" --list) || return 1
+    assert_output_line "$output" "● $I11_DEMO (missing)" '--list must mark the moved project missing' || return 1
+    assert_output_line "$output" "● $I11_APP" '--list must keep the other project healthy'
+}
+
+# Move with --parents takes the .claude/worktrees history along, rewrites
+# transcripts and keeps look-alike paths; --dry-run changes nothing.
+test_spaces_move_nested_worktree() {
+    issue11_paths
+    create_mock_project "$I11_DEMO"
+    create_mock_project "$I11_WORKTREE"
+    local new="$TEST_DIR/Moved  Here/My_App.v2/demo"
+    local new_wt="$new/.claude/worktrees/my feature"
+    local old_enc wt_enc new_enc new_wt_enc before output
+    old_enc=$(encode_path "$I11_DEMO")
+    wt_enc=$(encode_path "$I11_WORKTREE")
+    new_enc=$(encode_path "$new")
+    new_wt_enc=$(encode_path "$new_wt")
+    printf '{"cwd":"%s","file_path":"%s/src/file with spaces.txt","sibling":"%s 2/x","memory":"/c/projects/%s/memory/notes.md"}\n' \
+        "$(json_esc "$I11_WORKTREE")" "$(json_esc "$I11_WORKTREE")" "$(json_esc "$I11_DEMO")" "$wt_enc" \
+        > "$MOCK_CLAUDE_DIR/projects/$wt_enc/session1.jsonl"
+
+    before=$(snapshot_tree "$TEST_DIR")
+    output=$("$SCRIPT" "$I11_DEMO" "$new" -p --dry-run) || return 1
+    assert_output_has "$output" "$wt_enc/" 'Dry run must list the worktree history' || return 1
+    assert_output_has "$output" 'Nested entries to update: 1 reference(s)' 'Dry run must count the worktree entry' || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" 'Dry run must not change anything' || return 1
+
+    "$SCRIPT" "$I11_DEMO" "$new" -p -f > /dev/null || return 1
+    assert_not_exists "$I11_DEMO" || return 1
+    assert_exists "$new/README.md" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_enc" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$wt_enc" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/session1.jsonl" || return 1
+    local transcript="$MOCK_CLAUDE_DIR/projects/$new_wt_enc/session1.jsonl"
+    assert_eq "$(cat "$transcript")" \
+        "$(printf '{"cwd":"%s","file_path":"%s/src/file with spaces.txt","sibling":"%s 2/x","memory":"/c/projects/%s/memory/notes.md"}' \
+            "$(json_esc "$new_wt")" "$(json_esc "$new_wt")" "$(json_esc "$I11_DEMO")" "$new_wt_enc")" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new\"" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_wt\"" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "$I11_DEMO" || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_has "$output" 'All checks passed! No issues found.' 'The moved projects must be healthy'
+}
+
+# --here into a directory with spaces, and a merge into an existing
+# history folder of a space path.
+test_spaces_move_here_and_merge() {
+    local old="$TEST_DIR/Old  Place/My App.v1" target="$TEST_DIR/Target Dir_x.y"
+    create_mock_project "$old"
+    mkdir -p "$target"
+    local new="$target/My App.v1" new_enc
+    new_enc=$(encode_path "$new")
+    add_session "$new_enc" "$new" opened-here.jsonl
+    (cd "$target" && "$SCRIPT" --here "$old" -f > /dev/null) || return 1
+    assert_dir_exists "$new" || return 1
+    assert_not_exists "$old" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/session1.jsonl" 'Old session must be merged' || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/opened-here.jsonl" 'Existing session must stay' || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$old")" 'Emptied folder must be removed' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new\""
+}
+
+# --fix with a new path (old path auto-detected) and full auto-detect, with
+# --dry-run first, for projects with spaces, underscores and dots.
+test_spaces_fix_detect_and_auto() {
+    issue11_paths
+    create_mock_project "$I11_DEMO"
+    create_mock_project "$I11_APP"
+    local new_demo="$TEST_DIR/Projects/My Work/demo" new_app="$TEST_DIR/New  Stuff/sub dir" output
+    mkdir -p "$TEST_DIR/Projects/My Work" "$TEST_DIR/New  Stuff"
+    mv "$I11_DEMO" "$new_demo"
+    "$SCRIPT" --fix "$new_demo" -f > /dev/null || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_demo\"" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_demo")/session1.jsonl" || return 1
+
+    mv "$I11_APP" "$new_app"
+    cp "$MOCK_CLAUDE_DIR/history.jsonl" "$TEST_DIR/index-before"
+    output=$("$SCRIPT" --fix --dry-run) || return 1
+    assert_output_has "$output" "Would fix: $I11_APP → $new_app" 'Dry run must find the moved project' || return 1
+    cmp "$TEST_DIR/index-before" "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$I11_APP")" || return 1
+    output=$("$SCRIPT" --fix -f) || return 1
+    assert_output_has "$output" 'Fixed 1 of 1 broken reference(s).' 'Auto fix must repair the project' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new_app\"" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new_app")/session1.jsonl" || return 1
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_has "$output" 'All checks passed! No issues found.' 'Fixed projects must be healthy'
+}
+
+test_spaces_info_and_remove() {
+    issue11_paths
+    create_mock_project "$I11_DEMO"
+    create_mock_project "$I11_DEMO 2"
+    local output
+    output=$("$SCRIPT" --info "$I11_DEMO") || return 1
+    assert_output_line "$output" "Path: $I11_DEMO" 'Info must show the path' || return 1
+    assert_output_has "$output" "Encoded: $(encode_path "$I11_DEMO")" 'Info must show the encoded name' || return 1
+    assert_output_has "$output" 'Sessions: 1 JSONL file(s)' 'Info must find the session folder' || return 1
+    assert_output_has "$output" 'History entries: 1' 'Info must count the history entry' || return 1
+
+    "$SCRIPT" --remove "$I11_DEMO" -f > /dev/null || return 1
+    assert_not_exists "$I11_DEMO" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$I11_DEMO")" || return 1
+    assert_not_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$I11_DEMO\"" || return 1
+    assert_dir_exists "$I11_DEMO 2" 'The look-alike project must stay' || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$I11_DEMO 2")/session1.jsonl" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$I11_DEMO 2\""
+}
+
+# Project and archive paths with spaces; the manifest keeps the original
+# path and the unpacked history and transcripts use the new one.
+test_spaces_pack_unpack() {
+    issue11_paths
+    create_mock_project "$I11_DEMO"
+    local archive_dir="$TEST_DIR/My  Archives_v1.0" new="$TEST_DIR/Restored Here/demo copy.v2" output
+    mkdir -p "$archive_dir"
+    "$SCRIPT" --pack "$I11_DEMO" "$archive_dir/demo pack" -f > /dev/null || return 1
+    local archive="$archive_dir/demo pack.claudepack"
+    assert_exists "$archive" || return 1
+    mkdir -p "$TEST_DIR/manifest"
+    tar -xzf "$archive" -C "$TEST_DIR/manifest" manifest.json || return 1
+    assert_valid_json "$TEST_DIR/manifest/manifest.json" || return 1
+    assert_contains "$TEST_DIR/manifest/manifest.json" "\"original_path\": \"$(json_esc "$I11_DEMO")\"" || return 1
+    assert_contains "$TEST_DIR/manifest/manifest.json" "\"encoded_path\": \"$(encode_path "$I11_DEMO")\"" || return 1
+    assert_contains "$TEST_DIR/manifest/manifest.json" '"project_name": "demo"' || return 1
+
+    (cd "$archive_dir" && "$SCRIPT" --pack "$I11_DEMO" -f > /dev/null) || return 1
+    assert_exists "$archive_dir/demo.claudepack" 'Default archive name must land in the current directory' || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run) || return 1
+    assert_output_has "$output" "Original Location: $I11_DEMO" 'Preview must read the original path' || return 1
+    assert_not_exists "$new" || return 1
+    "$SCRIPT" --unpack "$archive" "$new" -p -f > /dev/null || return 1
+    assert_exists "$new/README.md" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")/session1.jsonl" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new\"" || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$I11_DEMO\"" 'Packing must keep the source entry' || return 1
+    assert_valid_jsonl "$MOCK_CLAUDE_DIR/history.jsonl" || return 1
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_has "$output" 'All checks passed! No issues found.' 'Both copies must be healthy'
+}
+
+# Bounded transcript rewriting and rollback with spaces, underscores and dots.
+test_spaces_move_anchors_transcript_paths() {
+    run_anchored_transcript_test move 'My  Project_v1.0 demo' 'Moved Here_v2.0 demo'
+}
+test_spaces_fix_anchors_transcript_paths() {
+    run_anchored_transcript_test fix 'My  Project_v1.0 demo' 'Moved Here_v2.0 demo'
+}
+test_spaces_unpack_anchors_transcript_paths() {
+    run_anchored_transcript_test unpack 'My  Project_v1.0 demo' 'Moved Here_v2.0 demo' 'my pack.claudepack'
+}
+test_spaces_move_rolls_back_transcript_edits() {
+    run_transcript_rollback_test move 'My  Src_dir.v1' 'Dest Dir.v2'
+}
+test_spaces_fix_rolls_back_transcript_edits() {
+    run_transcript_rollback_test fix 'My  Src_dir.v1' 'Dest Dir.v2'
+}
+
+# Windows history entries with spaces: listed with their session folder,
+# reported as broken, kept by --prune and repaired by --fix --from/--to.
+test_win_spaces_list_verify_prune_fix() {
+    PATH_ENCODING=windows
+    local old='C:\Users\My  Name\My_App.v1' old_enc='C--Users-My--Name-My-App-v1'
+    local new new_enc new_hist output
+    mkdir -p "$TEST_DIR/New Home/My_App.v1"
+    new=$(get_absolute_path "$TEST_DIR/New Home/My_App.v1") || return 1
+    new_enc=$(encode_path "$new")
+    new_hist=$(to_history_form "$new")
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    printf '{"cwd":"%s","sibling":"%s 2\\\\x"}\n' "$(json_esc "$old")" "$(json_esc "$old")" \
+        > "$MOCK_CLAUDE_DIR/projects/$old_enc/s.jsonl"
+    index_project "$old"
+
+    output=$("$SCRIPT" --encoding windows --list) || return 1
+    assert_output_line "$output" "● C:/Users/My  Name/My_App.v1 (missing)" 'Windows path must be listed as one project' || return 1
+    assert_output_has "$output" 'Sessions: 1' 'Its session folder must be found' || return 1
+    "$SCRIPT" --encoding windows --list --json > "$TEST_DIR/list.json" || return 1
+    assert_valid_json "$TEST_DIR/list.json" || return 1
+    assert_contains "$TEST_DIR/list.json" '{"path":"C:/Users/My  Name/My_App.v1","exists":false,"sessions":1,' || return 1
+    output=$("$SCRIPT" --encoding windows --verify) || return 1
+    assert_output_has "$output" 'Found 1 broken history reference(s)' 'The Windows path is broken here' || return 1
+    assert_output_has "$output" 'No orphaned session folders' 'Its folder is not orphaned' || return 1
+    "$SCRIPT" --encoding windows --prune -f > /dev/null || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$old_enc" 'Prune must keep the folder' || return 1
+
+    "$SCRIPT" --encoding windows --fix --from "$old" --to "$TEST_DIR/New Home/My_App.v1" -f > /dev/null || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$old_enc" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/s.jsonl")" \
+        "$(printf '{"cwd":"%s","sibling":"%s 2\\\\x"}' "$new_hist" "$(json_esc "$old")")" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/history.jsonl")" "{\"project\":\"$new_hist\",\"session\":\"s\"}" || return 1
+    output=$("$SCRIPT" --encoding windows --verify) || return 1
+    assert_output_has "$output" 'All checks passed! No issues found.' 'The fixed Windows project must be healthy'
 }
 
 # ============================================================================
@@ -3231,6 +3529,20 @@ main() {
         test_fix_reports_partial_transcript_restore
         test_win_here_with_backslash_argument
         test_win_info_remove_and_prune
+        # Issue #11: spaces, underscores and dots in paths
+        test_encode_path_issue11_examples
+        test_spaces_list_verify_prune
+        test_spaces_move_nested_worktree
+        test_spaces_move_here_and_merge
+        test_spaces_fix_detect_and_auto
+        test_spaces_info_and_remove
+        test_spaces_pack_unpack
+        test_spaces_move_anchors_transcript_paths
+        test_spaces_fix_anchors_transcript_paths
+        test_spaces_unpack_anchors_transcript_paths
+        test_spaces_move_rolls_back_transcript_edits
+        test_spaces_fix_rolls_back_transcript_edits
+        test_win_spaces_list_verify_prune_fix
     )
 
     # Run specific test or all tests
