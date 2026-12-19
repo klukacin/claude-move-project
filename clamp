@@ -1162,6 +1162,24 @@ same_project_path() {
     [[ -e "$1" && -e "$2" && "$1" -ef "$2" ]]
 }
 
+# Succeed if encoded names $1 and $2 address the same stored data: the
+# same history folder (same_history_folder), or one existing legacy entry
+# in any of EXTRA_DIRS. A case-insensitive filesystem makes -a-Proj-api and
+# -a-proj-api one entry even when no history folder exists; on a
+# case-sensitive filesystem they stay distinct (no case folding).
+same_encoded_entry() {
+    local extra a b
+    same_history_folder "$1" "$2" && return 0
+    for extra in "${EXTRA_DIRS[@]}"; do
+        a="$CLAUDE_DIR/$extra/$1"
+        b="$CLAUDE_DIR/$extra/$2"
+        if [[ -e "$a" && -e "$b" && "$a" -ef "$b" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Print the first live project other than $2 (and the optional $3) whose
 # path encodes to root folder name $1, and fail if there is none. Evidence
 # is the same as in is_child_history_folder: project paths in history.jsonl
@@ -1169,9 +1187,12 @@ same_project_path() {
 # directory or listed in history.jsonl; stale cwd values of vanished paths
 # never compete. Paths that are $2 or $3 by name or filesystem identity
 # never compete, so a same-encoding rename (my_app -> my-app, $3 = the fix
-# or move destination) is not ambiguous.
+# or move destination) is not ambiguous. Paths at or under any further
+# argument (subtree roots) never compete either.
 root_competing_owner() {
-    local name="$1" self="$2" other="${3:-}" projects path
+    local name="$1" self="$2" other="${3:-}" projects path tree skip
+    shift 2
+    [[ $# -gt 0 ]] && shift
     projects=$(_extract_history_projects)
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue
@@ -1179,10 +1200,18 @@ root_competing_owner() {
         if [[ "$PATH_ENCODING" != windows && ${#path} -ne ${#name} ]]; then
             continue
         fi
-        same_history_folder "$(encode_path "$path")" "$name" || continue
+        same_encoded_entry "$(encode_path "$path")" "$name" || continue
         if same_project_path "$path" "$self" || same_project_path "$path" "$other"; then
             continue
         fi
+        skip=false
+        for tree in "$@"; do
+            if path_is_or_under "$path" "$tree"; then
+                skip=true
+                break
+            fi
+        done
+        [[ "$skip" == false ]] || continue
         if [[ -d "$path" ]] || _list_has "$projects" "$path"; then
             printf '%s\n' "$path"
             return 0
@@ -1365,10 +1394,16 @@ extra_will_merge() {
 }
 
 # Refuse the legacy plan before anything is changed: symlinked directories,
-# sources or destinations, aliased endpoints, and collisions that are not
-# directory-into-directory merges (a file and a directory, or two files)
+# sources or destinations, aliased endpoints, collisions that are not
+# directory-into-directory merges (a file and a directory, or two files),
+# and merges into a destination entry that a live third-party project owns.
+# $1 and $2 are the old and new project paths of the move or fix: projects
+# at or under either never count as third parties (the source subtree moves
+# with it, the destination subtree is where it goes). A destination that is
+# itself a planned source is staged away first and is not merged into.
 validate_extra_plan() {
-    local i base src dst
+    local old_path="${1:-}" new_path="${2:-}"
+    local i base src dst owner checked=""
     for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
         base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
         src="$base/${EXTRA_SRC[$i]}"
@@ -1393,6 +1428,17 @@ validate_extra_plan() {
             log_error "Legacy context entry collides with an existing entry and both are not directories: $src -> $dst"
             log_error "Refusing to migrate: nothing was changed"
             return 1
+        fi
+        # One owner check per destination name (it covers every directory)
+        if [[ -n "$old_path" ]] && extra_will_merge "$i" && \
+            ! _list_has "$checked" "${EXTRA_DST[$i]}"; then
+            checked="${checked}${checked:+$'\n'}${EXTRA_DST[$i]}"
+            if owner=$(root_competing_owner "${EXTRA_DST[$i]}" "$old_path" "$new_path" "$old_path" "$new_path"); then
+                log_error "Destination legacy context entry $dst belongs to the live project $owner (same encoded name)."
+                log_error "Merging into it would mix the data of two projects. Separate them by hand first."
+                log_error "Refusing to migrate: nothing was changed"
+                return 1
+            fi
         fi
     done
 }
@@ -2178,7 +2224,7 @@ validate_move() {
         exit 1
     fi
     build_extra_plan "$OLD_ENCODED" "$NEW_ENCODED"
-    if ! validate_extra_plan; then
+    if ! validate_extra_plan "$SOURCE_ABS" "$DEST_ABS"; then
         exit 1
     fi
 }
@@ -2633,6 +2679,24 @@ manifest_value() {
 }
 
 # Show preview for unpack operation
+# Print the session IDs of the regular <id>.jsonl transcripts in the
+# archive's sessions/ member, sorted and unique. $1 is the plain listing
+# (tar -tz, "./" prefixes removed). Only a regular file is a transcript:
+# the verbose listing's type column ("-") filters out directories, symlinks
+# and hard link records named <id>.jsonl. Valid IDs hold no spaces, so the
+# name is the last field of the line. The unpack preview and the restore
+# both use this policy, so they agree on what is restored.
+archive_session_ids() {
+    local listing="$1" regular
+    regular=$(archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null | \
+        sed -n 's|^-.* \(\./\)\{0,1\}sessions/\([^/ ]*\)\.jsonl$|\2|p') || true
+    LC_ALL=C comm -12 \
+        <(sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' <<< "$listing" | LC_ALL=C sort -u) \
+        <(printf '%s\n' "$regular" | LC_ALL=C sort -u) | while IFS= read -r id; do
+            if valid_context_name "$id"; then printf '%s\n' "$id"; fi
+        done
+}
+
 show_preview_unpack() {
     echo ""
     echo "Claude Code Project Unpack"
@@ -2690,7 +2754,7 @@ show_preview_unpack() {
     # neither): extract only those parts to preview them
     # Membership tests use here-strings: grep -q stops reading at the first
     # match, and a writer in a pipe would then fail with SIGPIPE (pipefail).
-    local listing ids regular members=()
+    local listing ids members=()
     listing=$(archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null | sed 's|^\./||') || true
     if grep -q '^session-context\(/\|$\)' <<< "$listing"; then
         members+=(session-context)
@@ -2700,17 +2764,7 @@ show_preview_unpack() {
     fi
     if [[ ${#members[@]} -gt 0 ]]; then
         archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}" 2>/dev/null || true
-        # Only a regular file is a transcript, as in session_ids_in during
-        # the restore: the verbose listing's type column ("-") filters out
-        # directories, symlinks and hard links named <id>.jsonl. Valid IDs
-        # hold no spaces, so the name is the last field of the line.
-        regular=$(archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null | \
-            sed -n 's|^-.* \(\./\)\{0,1\}sessions/\([^/ ]*\)\.jsonl$|\2|p') || true
-        ids=$(LC_ALL=C comm -12 \
-            <(sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' <<< "$listing" | LC_ALL=C sort -u) \
-            <(printf '%s\n' "$regular" | LC_ALL=C sort -u) | while IFS= read -r id; do
-                if valid_context_name "$id"; then printf '%s\n' "$id"; fi
-            done)
+        ids=$(archive_session_ids "$listing")
         restore_archived_context "$TEMP_DIR" false "$ids"
         if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
             echo "Session-Linked Context:"
@@ -3105,7 +3159,15 @@ execute_unpack() {
     # entries are kept.
     if [[ -d "$TEMP_DIR/session-context" || -d "$TEMP_DIR/extra-dirs" ]]; then
         log_info "Restoring session-linked context..."
-        restore_archived_context "$TEMP_DIR" true "$(session_ids_in "$TEMP_DIR/sessions")"
+        # Same membership as the preview: regular transcript members of the
+        # archive (no hard link records) that were extracted as regular
+        # files (session_ids_in)
+        local archive_ids listing
+        listing=$(archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null | sed 's|^\./||') || true
+        archive_ids=$(LC_ALL=C comm -12 \
+            <(archive_session_ids "$listing" | LC_ALL=C sort -u) \
+            <(session_ids_in "$TEMP_DIR/sessions" | LC_ALL=C sort -u))
+        restore_archived_context "$TEMP_DIR" true "$archive_ids"
         log_success "Restored $CONTEXT_RESTORE_NEW session-linked context item(s) and ${#LEGACY_RESTORE[@]} legacy context entr(ies)"
         if [[ $CONTEXT_RESTORE_KEPT -gt 0 ]]; then
             log_warn "Kept $CONTEXT_RESTORE_KEPT existing session-linked context item(s)"
@@ -3704,7 +3766,7 @@ execute_fix_explicit() {
         return 1
     fi
     build_extra_plan "$old_encoded" "$new_encoded"
-    if ! validate_extra_plan; then
+    if ! validate_extra_plan "$old_path" "$new_path"; then
         return 1
     fi
 
