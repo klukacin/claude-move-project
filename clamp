@@ -3003,8 +3003,8 @@ execute_fix_auto() {
     local broken_count=0
     local seen=""
 
+    local unique_projects=""
     if [[ -f "$HISTORY_FILE" ]]; then
-        local unique_projects
         unique_projects=$(_extract_history_projects)
         if [[ -n "$unique_projects" ]]; then
             while IFS= read -r proj_path; do
