@@ -3088,6 +3088,19 @@ issue11_paths() {
     I11_APP="$TEST_DIR/My  Projects/My_App.v1/sub dir"
 }
 
+# Print the arguments a printed shell command line passes to cd, clamp and
+# mkdir, one per line, after replacing <placeholders> with PLACEHOLDER.
+hint_args() {
+    local cmd="$1"
+    cmd=$(printf '%s\n' "$cmd" | sed -e 's/^ *//' -e 's/<[a-z-]*>/PLACEHOLDER/g')
+    (
+        cd() { printf '%s\n' "$@"; }
+        clamp() { printf '%s\n' "$@"; }
+        mkdir() { printf '%s\n' "$@"; }
+        claude() { :; }
+        eval "$cmd"
+    )
+}
 
 # Assert that output $1 has a line equal to $2 once colors and leading
 # spaces are removed.
@@ -3103,8 +3116,64 @@ assert_output_line() {
     fi
 }
 
+# Print the line that follows the first line containing $2 in output $1.
+line_after() {
+    printf '%s\n' "$1" | grep -F -A1 -- "$2" | sed -n 2p
+}
 
+# Print the rest of the first output line containing $2, after $2.
+text_after() {
+    printf '%s\n' "$1" | grep -F -- "$2" | head -1 | sed "s/^.*$(printf '%s' "$2" | sed 's/[]\/.*^$[]/\\&/g')//"
+}
 
+# Bug: printed command lines left paths with spaces and shell characters
+# unquoted, so pasting "cd <dest> && claude --continue" failed.
+test_printed_commands_quote_paths() {
+    local base="$TEST_DIR/My  Projects/it's \$HOME_dir.v1"
+    local src="$base/demo app" dest="$base/moved app" archive="$base/my pack.claudepack" output
+    create_mock_project "$src"
+
+    output=$("$SCRIPT" "$src" "$dest" -f) || return 1
+    assert_eq "$(hint_args "$(line_after "$output" 'Resume your session with:')")" "$dest" \
+        'Move must print a cd command that reaches the destination' || return 1
+
+    mv "$dest" "$src"
+    output=$("$SCRIPT" --fix --from "$dest" --to "$src" -f) || return 1
+    assert_eq "$(hint_args "$(line_after "$output" 'Resume your session with:')")" "$src" \
+        'Fix must print a cd command that reaches the project' || return 1
+
+    output=$("$SCRIPT" --pack "$src" "$archive" -f) || return 1
+    assert_eq "$(hint_args "$(line_after "$output" 'To unpack on another machine:')")" \
+        "$(printf '%s\n' --unpack "$archive" PLACEHOLDER)" \
+        'Pack must print an unpack command with the archive as one argument' || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$base/restored app" -f) || return 1
+    assert_eq "$(hint_args "$(line_after "$output" 'Resume your session with:')")" "$base/restored app" \
+        'Unpack must print a cd command that reaches the restored project' || return 1
+
+    if output=$("$SCRIPT" "$src" "$base/missing dir/x" -f 2>&1); then
+        echo '  Assertion failed: move into a missing parent should fail'
+        return 1
+    fi
+    assert_eq "$(hint_args "$(text_after "$output" 'Create it first with: ')")" \
+        "$(printf '%s\n' -p "$base/missing dir")" \
+        'The mkdir hint must create the missing parent' || return 1
+
+    mkdir -p "$base/new home/lonely app"
+    if output=$("$SCRIPT" --fix "$base/new home/lonely app" 2>&1); then
+        echo '  Assertion failed: --fix without a candidate should fail'
+        return 1
+    fi
+    assert_eq "$(hint_args "$(text_after "$output" 'Try: ')")" \
+        "$(printf '%s\n' --fix --from PLACEHOLDER --to "$base/new home/lonely app")" \
+        'The --fix hint must name the new path as one argument' || return 1
+
+    index_project "$base/gone app"
+    output=$("$SCRIPT" --fix --dry-run) || return 1
+    assert_eq "$(hint_args "$(line_after "$output" 'No matching directory found. Use:')")" \
+        "$(printf '%s\n' --fix --from "$base/gone app" --to PLACEHOLDER)" \
+        'The automatic --fix hint must name the broken path as one argument'
+}
 
 
 
@@ -3530,6 +3599,7 @@ main() {
         test_win_here_with_backslash_argument
         test_win_info_remove_and_prune
         # Issue #11: spaces, underscores and dots in paths
+        test_printed_commands_quote_paths
         test_encode_path_issue11_examples
         test_spaces_list_verify_prune
         test_spaces_move_nested_worktree

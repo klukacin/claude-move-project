@@ -389,6 +389,19 @@ sed_in_place() {
     fi
 }
 
+# Quote a path for a command line printed for the user to paste, such as
+# "cd <dest> && claude --continue". Plain paths are printed as they are;
+# any other path (spaces, quotes, $, ...) is single-quoted. Done with sed so
+# bash 3.2 and bash 5.2 agree.
+shell_quote() {
+    local plain='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:@%+=,-]+$'
+    if [[ "$1" =~ $plain ]]; then
+        printf '%s\n' "$1"
+    else
+        printf "'%s'\n" "$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")"
+    fi
+}
+
 # Rewrite project paths in history.jsonl: the exact path, plus the prefix
 # rule (trailing slash) for projects nested inside it. Paths are matched in
 # their JSON-escaped form, then escaped for sed.
@@ -1417,7 +1430,7 @@ validate_move() {
     raw_parent=$(path_dirname "$DESTINATION")
     if [[ ! -d "$raw_parent" && "$PARENTS" != true ]]; then
         log_error "Destination parent directory does not exist: $raw_parent"
-        echo "Create it first with: mkdir -p \"$raw_parent\""
+        echo "Create it first with: mkdir -p $(shell_quote "$raw_parent")"
         echo "Or use -p/--parents to create automatically"
         exit 1
     fi
@@ -1503,7 +1516,7 @@ validate_pack() {
     archive_parent=$(path_dirname "$ARCHIVE_PATH")
     if [[ ! -d "$archive_parent" ]]; then
         log_error "Archive parent directory does not exist: $archive_parent"
-        echo "Create it first with: mkdir -p \"$archive_parent\""
+        echo "Create it first with: mkdir -p $(shell_quote "$archive_parent")"
         exit 1
     fi
     ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH")
@@ -1559,7 +1572,7 @@ validate_unpack() {
             fi
         else
             log_error "Destination parent directory does not exist: $dest_parent"
-            echo "Create it first with: mkdir -p \"$dest_parent\""
+            echo "Create it first with: mkdir -p $(shell_quote "$dest_parent")"
             echo "Or use -p/--parents to create automatically"
             exit 1
         fi
@@ -1995,7 +2008,7 @@ execute_move() {
     log_success "Migration complete!"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $DEST_ABS && claude --continue"
+    echo "  cd $(shell_quote "$DEST_ABS") && claude --continue"
 }
 
 # Execute remove operation
@@ -2110,7 +2123,7 @@ EOF
     echo "Size: $archive_size"
     echo ""
     echo "To unpack on another machine:"
-    echo "  clamp --unpack $ARCHIVE_PATH <destination>"
+    echo "  clamp --unpack $(shell_quote "$ARCHIVE_PATH") <destination>"
 }
 
 # Execute unpack operation
@@ -2196,7 +2209,7 @@ execute_unpack() {
     echo "Project restored to: $DEST_ABS"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $DEST_ABS && claude --continue"
+    echo "  cd $(shell_quote "$DEST_ABS") && claude --continue"
 }
 
 # Get last modified time of a file in human-readable format
@@ -2836,7 +2849,7 @@ execute_fix_explicit() {
     log_success "Fix complete!"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $new_path && claude --continue"
+    echo "  cd $(shell_quote "$new_path") && claude --continue"
 }
 
 # Fix with auto-detected old path from a new path
@@ -2874,7 +2887,7 @@ execute_fix_detect_old() {
 
     if [[ $candidate_count -eq 0 ]]; then
         log_warn "No broken references found matching '$new_name'"
-        echo "Try: clamp --fix --from <old-path> --to $new_path"
+        echo "Try: clamp --fix --from <old-path> --to $(shell_quote "$new_path")"
         return 1
     elif [[ $candidate_count -eq 1 ]]; then
         local first_candidate
@@ -3009,7 +3022,7 @@ execute_fix_auto() {
 
         if [[ $match_count -eq 0 ]]; then
             echo "    No matching directory found. Use:"
-            echo "    clamp --fix --from \"$bp\" --to <new-path>"
+            echo "    clamp --fix --from $(shell_quote "$bp") --to <new-path>"
         elif [[ $match_count -eq 1 ]]; then
             local single_match
             single_match=$(echo "$matches" | head -1)
