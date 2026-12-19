@@ -379,6 +379,7 @@ The test suite covers:
 - Relative path resolution
 - mv-like destination behavior
 - Special characters (brackets, spaces, dots)
+- Paths with spaces, underscores and dots (including `.claude/worktrees/...` and Windows paths) across every command (Issue #11)
 - Symlink handling
 - Dry-run mode
 - Error conditions (missing source, existing dest)

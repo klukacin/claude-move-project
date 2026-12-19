@@ -34,6 +34,8 @@ Test locally by running with `--dry-run` flag:
 - `--encoding windows` normalizes MSYS `/d/...`, forward/backslash Windows paths, and UNC paths via `windows_path`, `to_history_form`/`from_history_form`, `path_dirname`, and `filesystem_pwd` while keeping `encode_path`'s ASCII non-alphanumeric replacement rule intact and preserving `CLAUDE_CONFIG_DIR`
 - Interactive confirmations use `read_confirmation` (stdin works for both tty and piped runs); auto-detect `--fix` iterates `$broken_paths` on FD 3 (`3<<<`) so confirmations never consume loop lines
 - `_list_has` uses `grep -qFx --` (note `--` to handle values starting with `-`)
+- Paths are printed with `printf '%s'` (colors via `%b`), never `echo -e`, so backslashes in a path stay literal. Command lines printed for the user to paste (`cd ... && claude --continue`, `mkdir -p ...`, `clamp --unpack ...`, `clamp --fix ...`) quote paths with `shell_quote`
+- `find -name` gets names through `escape_glob`, so `[`, `]`, `*`, `?` and `\` in a project name match literally
 
 ## Migration Sequence
 
