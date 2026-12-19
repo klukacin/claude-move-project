@@ -23,6 +23,9 @@ A bash utility that moves Claude Code projects while preserving all session hist
 - Auto-create parent directories with `-p`/`--parents`
 - Automatically migrates session history from `~/.claude/projects/`
 - Updates all path references in `~/.claude/history.jsonl`
+- Handles additional context directories: session-linked `file-history/`,
+  `todos/`, `tasks/`, `debug/` and `session-env/` entries, plus legacy
+  encoded-path entries (see [Additional Context Directories](#additional-context-directories))
 - Atomic rollback if any step fails
 - Dry-run mode to preview changes before execution
 
@@ -327,6 +330,54 @@ you; review that folder before running `--prune`. If the old folder had been
 staged because of an overlapping name, it returns to its old name, or to a
 `.clamp-conflict-*` folder when that name is taken, and clamp prints which.
 
+### Additional Context Directories
+
+Besides `projects/` and `history.jsonl`, Claude Code keeps per-session
+context in other directories of `~/.claude/`. Current Claude Code names
+these entries after the **session ID**, the name of a `<id>.jsonl` transcript
+in the project's history folder, not after the project path:
+
+| Entry | Content |
+|-------|---------|
+| `file-history/<id>/` | File snapshots for checkpoint/rewind |
+| `todos/<id>.json`, `todos/<id>-agent-*.json` | Todo lists |
+| `tasks/<id>/` | Task lists |
+| `debug/<id>.txt` | Debug logs |
+| `session-env/<id>/` | Session environment hooks |
+
+`shell-snapshots/` holds global `snapshot-<shell>-<id>.sh` files that belong
+to no project or session; clamp never moves, packs or deletes them.
+
+Older tools and scripts (for example `claude-mv`) also keep entries named
+after the encoded project path: `file-history/<encoded>`, `todos/<encoded>`,
+`shell-snapshots/<encoded>` and `debug/<encoded>` (`EXTRA_DIRS` in `clamp`).
+
+What each operation does:
+
+- **Move and `--fix`**: session IDs do not change, so session-linked context
+  stays where it is and stays linked; the preview reports how much there is.
+  Legacy encoded-path entries of the project and of its nested projects are
+  renamed with the history folders, using the same plan: they are checked
+  before any write (a symlinked entry or directory, or a collision between a
+  file and a directory, refuses the whole migration), merged into an existing
+  destination directory, staged through `.clamp-stage-*` names when old and
+  new names overlap, and rolled back with everything else if a later step
+  fails.
+- **`--pack`**: the context of the project's sessions is stored under
+  `session-context/` and legacy entries under `extra-dirs/`; `manifest.json`
+  records a summary. Entries that contain a symlink are skipped.
+- **`--unpack`**: restores both. Only known directories and entries of
+  sessions in the archive are restored; symlinks and symlinked target
+  directories are refused, and an entry that already exists is kept (with a
+  warning), never overwritten. `--dry-run` shows what would be restored.
+  Archives made by older clamp versions unpack as before.
+- **`--remove`**: deletes the context of the project's sessions, except for
+  sessions that another history folder in `~/.claude/projects/` also
+  references, and the project's legacy entries.
+- **`--info`**: shows counts and sizes per directory.
+- **`--prune`**: only removes orphaned folders in `~/.claude/projects/`; it
+  never looks inside the context directories.
+
 ### Fix Operation
 
 The most common scenario: you already moved a folder with `mv` and Claude sessions broke.
@@ -357,6 +408,9 @@ project-name.claudepack
 ├── manifest.json        # Metadata (version, original path, timestamp)
 ├── project/             # Project files including .claude/ settings
 ├── sessions/            # Session JSONL files from ~/.claude/projects/
+├── session-context/     # Optional: file-history/, todos/, tasks/, debug/,
+│                        #   session-env/ entries of the packed sessions
+├── extra-dirs/          # Optional: legacy <dir>/<encoded-path> entries
 └── history-entries.jsonl  # Relevant entries from history.jsonl
 ```
 
@@ -393,7 +447,13 @@ The test suite covers:
 - Merging into an existing destination history folder, including `memory/`
 - Anchored session transcript `.jsonl` path rewriting and rollback
 - Windows encoding (`--encoding windows`), drive/UNC/MSYS normalization, and interactive pipe-safe prompts
-- `--prune` (orphaned folders, nothing to prune, dry-run)
+- `--prune` (orphaned folders, nothing to prune, dry-run, context directories untouched)
+- Additional context directories: legacy encoded-path entries (move, dry run,
+  merge, nested projects, overlapping names, symlink and collision refusal,
+  rollback, `--fix`, `--remove`, pack/unpack, `--info`) and session-linked
+  context (stays in place on move, pack/unpack round trip, collisions, old
+  archives, unsafe archive entries, shared-session guard on `--remove`,
+  global shell snapshots, `--info`)
 
 Continuous integration runs the suite on Ubuntu, macOS, and Windows (Git Bash), plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.
 

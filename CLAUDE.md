@@ -45,7 +45,8 @@ The script performs operations in this order (critical for rollback):
 3. Rename history folder in `~/.claude/projects/`, plus nested project
    folders (sub-projects, worktrees). If a destination folder already
    exists, merge into it (`merge_history_folder`, recursive for subfolders
-   such as `memory/`; colliding files stay in the source with a warning)
+   such as `memory/`; colliding files stay in the source with a warning).
+   Then rename or merge legacy encoded-path entries (`apply_extra_plan`)
 4. Rewrite matching bounded path references inside session transcript `.jsonl`
    files (`rewrite_paths_in_session_jsonls`: backs up modified files under
    `TRANSCRIPT_BACKUP_DIR` first, skips non-matching files, and uses
@@ -104,6 +105,30 @@ commits each fix before the next, so rollback covers only the fix in progress.
 - `apply_history_plan`: when a source is another pair's destination, phase A
   moves such sources to `.clamp-stage-$$-<i>` inside `$PROJECTS_DIR`, phase B
   renames or merges every folder into its destination.
+
+## Additional Context Directories
+
+- Session-linked context (`SESSION_CONTEXT_DIRS`): `file-history/<id>/`,
+  `todos/<id>.json`, `todos/<id>-agent-*.json`, `tasks/<id>/`,
+  `debug/<id>.txt`, `session-env/<id>/`, keyed by the session ID of a
+  `<id>.jsonl` in the history folder. `session_ids_in` discovers IDs and
+  `valid_context_name` rejects empty, `.`, `..`, slash and glob names.
+  Move/fix never touch these (IDs do not change); previews report them via
+  `print_context_stays_linked`.
+- Legacy encoded-path entries (`EXTRA_DIRS`: file-history, todos,
+  shell-snapshots, debug, as `<dir>/<encoded>`): `build_extra_plan` pairs
+  the root and planned nested history folder pairs, `validate_extra_plan`
+  refuses symlinks, aliased endpoints and non-directory collisions before
+  any write, `apply_extra_plan` stages/renames/merges through `journal_mv`
+  and `_merge_dir_contents` (deferred rmdir), `commit_extra_plan` unstages
+  leftovers.
+- `--remove` (`plan_remove_context`) skips sessions referenced by another
+  history folder (`session_id_shared`). `--pack` stores `session-context/`
+  and `extra-dirs/`; `--unpack` (`restore_archived_context`) restores only
+  known entries of archived sessions, refuses symlinks, keeps existing
+  entries and records created ones in `UNPACK_CREATED` for rollback.
+- Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
+  involved. Never touch `~/.claude.json`.
 
 ## Rollback Journal
 
