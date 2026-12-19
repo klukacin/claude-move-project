@@ -57,6 +57,42 @@ PLAN_CUR=()
 PLAN_AMBIGUOUS=()
 # Entries left in a source folder by the last merge (name collisions)
 MERGE_COLLISIONS=0
+
+# Legacy per-project directories whose entries are named after the encoded
+# project path ($CLAUDE_DIR/<dir>/<encoded>), as older tools and scripts
+# such as claude-mv expect them. Move, fix, pack, unpack, remove and info
+# handle such entries when they exist; --prune never looks inside them.
+EXTRA_DIRS=("file-history" "todos" "shell-snapshots" "debug")
+# Directories where Claude Code keys entries by session ID (the name of a
+# <id>.jsonl transcript): file-history/<id>/, todos/<id>.json,
+# todos/<id>-agent-*.json, tasks/<id>/, debug/<id>.txt, session-env/<id>/.
+# shell-snapshots/snapshot-*.sh files are global and are never touched.
+SESSION_CONTEXT_DIRS=("file-history" "todos" "tasks" "debug" "session-env")
+# Planned legacy entry migrations of a move or fix (parallel arrays): the
+# extra directory, source and destination entry names, and where each
+# source currently is while the plan is applied (its name or a staging name)
+EXTRA_BASE=()
+EXTRA_SRC=()
+EXTRA_DST=()
+EXTRA_CUR=()
+# Filled by collect_session_context / collect_legacy_extras: entries
+# relative to $CLAUDE_DIR (e.g. todos/<id>.json, debug/<encoded>)
+CONTEXT_ENTRIES=()
+LEGACY_ENTRIES=()
+# Remove plan (validate_remove): context of sessions no other history
+# folder references, the number of shared sessions kept, legacy entries
+REMOVE_CONTEXT=()
+REMOVE_CONTEXT_KEPT=0
+REMOVE_EXTRAS=()
+# Pack plan (validate_pack)
+PACK_CONTEXT=()
+PACK_EXTRAS=()
+# Context entries created by unpack (absolute paths), removed on rollback
+UNPACK_CREATED=()
+# Counted by restore_archived_context
+CONTEXT_RESTORE_NEW=0
+CONTEXT_RESTORE_KEPT=0
+LEGACY_RESTORE=()
 SOURCE_ABS=""
 DEST_ABS=""
 # Set by validate_move when --parents has to create the destination's
@@ -178,6 +214,13 @@ What gets migrated:
   - ~/.claude/projects/[encoded-path]/ (session JSONL files, with anchored path rewriting)
   - ~/.claude/history.jsonl (path references updated)
   - .claude/ settings and CLAUDE.md files (within project)
+  - Legacy ~/.claude/{file-history,todos,shell-snapshots,debug}/[encoded-path]
+    entries (renamed or merged on move/fix, packed, restored, removed)
+  - Session-linked context keyed by session ID (file-history/<id>/, todos/<id>*.json,
+    tasks/<id>/, debug/<id>.txt, session-env/<id>/): stays linked on move/fix,
+    is packed and restored (existing entries kept), and is deleted by --remove
+    only for sessions no other project folder references
+  - Global shell-snapshots/snapshot-*.sh files are never touched
   Uses \$CLAUDE_CONFIG_DIR instead of ~/.claude when it is set.
 EOF
 }
@@ -944,6 +987,527 @@ apply_history_plan() {
     done
 }
 
+# ----------------------------------------------------------------------------
+# Additional context directories (session-linked and legacy encoded-path)
+# ----------------------------------------------------------------------------
+
+SAFE_NAME_CHARS='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+
+# Succeed if $1 is a safe session ID or context entry name: it starts with a
+# letter or digit and holds only letters, digits, ".", "_" and "-". It can
+# never be empty, ".", "..", or contain a slash or a glob character.
+valid_context_name() {
+    local re="^[$SAFE_NAME_CHARS][$SAFE_NAME_CHARS._-]*\$"
+    [[ "$1" =~ $re ]]
+}
+
+# Succeed if $1 looks like an encoded project path (letters, digits, "-")
+valid_encoded_name() {
+    local re="^[$SAFE_NAME_CHARS-]+\$"
+    [[ "$1" =~ $re ]]
+}
+
+# Print the session IDs of the <id>.jsonl transcripts directly inside the
+# given history folders, sorted and unique. Unsafe names are skipped.
+session_ids_in() {
+    local folder f id
+    for folder in "$@"; do
+        [[ -d "$folder" && ! -L "$folder" ]] || continue
+        for f in "$folder"/*.jsonl; do
+            [[ -e "$f" || -L "$f" ]] || continue
+            id="${f##*/}"
+            id="${id%.jsonl}"
+            if valid_context_name "$id"; then
+                printf '%s\n' "$id"
+            else
+                log_verbose "Ignoring unsafe session ID: $id" >&2
+            fi
+        done
+    done | sort -u
+}
+
+# Print the session ID that entry $2 of session-linked directory $1 belongs
+# to, or nothing if the name does not follow Claude Code's layout
+context_entry_session() {
+    local sub="$1" name="$2" id=""
+    case "$sub" in
+        file-history|tasks|session-env) id="$name" ;;
+        todos)
+            case "$name" in
+                *-agent-*.json) id="${name%%-agent-*}" ;;
+                *.json) id="${name%.json}" ;;
+            esac
+            ;;
+        debug)
+            case "$name" in
+                *.txt) id="${name%.txt}" ;;
+            esac
+            ;;
+    esac
+    if [[ -n "$id" ]] && valid_context_name "$id"; then
+        printf '%s\n' "$id"
+    fi
+}
+
+# Fill CONTEXT_ENTRIES with the existing session-linked entries of the
+# session IDs in $1 (one per line). Symlinked entries and symlinked context
+# directories are skipped with a warning: nothing is copied or deleted
+# through a symlink.
+collect_session_context() {
+    local ids="$1" sub base id candidate
+    CONTEXT_ENTRIES=()
+    [[ -n "$ids" ]] || return 0
+    for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        base="$CLAUDE_DIR/$sub"
+        if [[ -L "$base" ]]; then
+            log_warn "Skipping symlinked context directory: $base"
+            continue
+        fi
+        [[ -d "$base" ]] || continue
+        while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            case "$sub" in
+                todos) set -- "$base/$id.json" "$base/$id"-agent-*.json ;;
+                debug) set -- "$base/$id.txt" ;;
+                *) set -- "$base/$id" ;;
+            esac
+            for candidate in "$@"; do
+                [[ -e "$candidate" || -L "$candidate" ]] || continue
+                if [[ -L "$candidate" ]]; then
+                    log_warn "Skipping symlinked session context: $candidate"
+                    continue
+                fi
+                CONTEXT_ENTRIES+=("$sub/${candidate##*/}")
+            done
+        done <<< "$ids"
+    done
+}
+
+# Fill LEGACY_ENTRIES with the existing legacy entries named $1 in
+# EXTRA_DIRS. Symlinked entries or directories are skipped with a warning.
+collect_legacy_extras() {
+    local encoded="$1" extra base
+    LEGACY_ENTRIES=()
+    valid_encoded_name "$encoded" || return 0
+    for extra in "${EXTRA_DIRS[@]}"; do
+        base="$CLAUDE_DIR/$extra"
+        [[ -e "$base/$encoded" || -L "$base/$encoded" ]] || continue
+        if [[ -L "$base" || -L "$base/$encoded" ]]; then
+            log_warn "Skipping symlinked legacy context entry: $base/$encoded"
+            continue
+        fi
+        LEGACY_ENTRIES+=("$extra/$encoded")
+    done
+}
+
+# Print the number of distinct sessions the given context entries belong to
+context_session_count() {
+    local rel
+    for rel in "$@"; do
+        context_entry_session "${rel%%/*}" "${rel#*/}"
+    done | sort -u | wc -l | tr -d ' '
+}
+
+# Succeed if session ID $1 is referenced by a history folder other than
+# $2 (a <id>.jsonl transcript or an <id>/ subagent folder in it)
+session_id_shared() {
+    local id="$1" own="$2" folder
+    for folder in "$PROJECTS_DIR"/*/ "$PROJECTS_DIR"/.[!.]*/; do
+        folder="${folder%/}"
+        [[ -d "$folder" ]] || continue
+        if [[ "${folder##*/}" == "$own" ]]; then
+            continue
+        fi
+        if [[ -e "$PROJECTS_DIR/$own" && "$folder" -ef "$PROJECTS_DIR/$own" ]]; then
+            continue
+        fi
+        if [[ -e "$folder/$id.jsonl" || -L "$folder/$id.jsonl" || -e "$folder/$id" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Succeed if path $1 is a symlink or a directory that contains one
+contains_symlink() {
+    local found
+    [[ -L "$1" ]] && return 0
+    [[ -d "$1" ]] || return 1
+    found=$(find "$1" -type l -print 2>/dev/null) || true
+    [[ -n "$found" ]]
+}
+
+# Print the total size in KB of the given paths (relative to $CLAUDE_DIR)
+context_size_kb() {
+    local total=0 kb rel
+    for rel in "$@"; do
+        kb=$(du -sk "$CLAUDE_DIR/$rel" 2>/dev/null | cut -f1) || kb=0
+        total=$((total + ${kb:-0}))
+    done
+    echo "$total"
+}
+
+human_kb() {
+    local kb="$1"
+    if [[ $kb -ge 1048576 ]]; then
+        echo "$((kb / 1048576))G"
+    elif [[ $kb -ge 1024 ]]; then
+        echo "$((kb / 1024))M"
+    else
+        echo "${kb}K"
+    fi
+}
+
+# Print "<dir>: N item(s), SIZE" for every session-linked directory that
+# holds some of the given entries (relative to $CLAUDE_DIR)
+print_context_summary() {
+    local indent="$1" sub rel
+    shift
+    local matched
+    for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        matched=()
+        for rel in "$@"; do
+            if [[ "$rel" == "$sub"/* ]]; then
+                matched+=("$rel")
+            fi
+        done
+        if [[ ${#matched[@]} -gt 0 ]]; then
+            echo "$indent$sub: ${#matched[@]} item(s), $(human_kb "$(context_size_kb "${matched[@]}")")"
+        fi
+    done
+}
+
+# Print legacy entries (relative to $CLAUDE_DIR), one per line with size
+print_legacy_entries() {
+    local indent="$1" rel slash
+    shift
+    for rel in "$@"; do
+        slash=""
+        if [[ -d "$CLAUDE_DIR/$rel" ]]; then
+            slash="/"
+        fi
+        echo "$indent$rel$slash ($(human_kb "$(context_size_kb "$rel")"))"
+    done
+}
+
+# For move and fix previews: session-linked context needs no change because
+# session IDs survive a move, so only report how much stays linked. $1 is
+# the old root folder name, $2 the heading; $3 = blank adds an empty line.
+print_context_stays_linked() {
+    local folders=("$PROJECTS_DIR/$1") i ids
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        folders+=("$PROJECTS_DIR/${PLAN_SRC[$i]}")
+    done
+    ids=$(session_ids_in "${folders[@]}")
+    collect_session_context "$ids"
+    if [[ ${#CONTEXT_ENTRIES[@]} -eq 0 ]]; then
+        return 0
+    fi
+    echo "$2"
+    echo "  ${#CONTEXT_ENTRIES[@]} item(s) for $(context_session_count "${CONTEXT_ENTRIES[@]}") session(s) stay linked (keyed by session ID, not by path)"
+    if [[ "${3:-}" == blank ]]; then
+        echo ""
+    fi
+}
+
+# Plan the legacy entry migrations of a move or fix after
+# build_history_plan: the root pair (old -> new encoded name) and every
+# planned nested pair, in every EXTRA_DIRS directory where the source entry
+# exists. Nested entries move only with a confirmed nested history folder.
+build_extra_plan() {
+    local old_encoded="$1" new_encoded="$2"
+    local srcs=() dsts=() i extra base
+    EXTRA_BASE=()
+    EXTRA_SRC=()
+    EXTRA_DST=()
+    EXTRA_CUR=()
+    if [[ "$old_encoded" == "$new_encoded" ]]; then
+        return 0
+    fi
+    srcs+=("$old_encoded")
+    dsts+=("$new_encoded")
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        if [[ "${PLAN_KIND[$i]}" == "nested" ]]; then
+            srcs+=("${PLAN_SRC[$i]}")
+            dsts+=("${PLAN_DST[$i]}")
+        fi
+    done
+    for extra in "${EXTRA_DIRS[@]}"; do
+        base="$CLAUDE_DIR/$extra"
+        for ((i = 0; i < ${#srcs[@]}; i++)); do
+            if [[ -e "$base/${srcs[$i]}" || -L "$base/${srcs[$i]}" ]]; then
+                EXTRA_BASE+=("$extra")
+                EXTRA_SRC+=("${srcs[$i]}")
+                EXTRA_DST+=("${dsts[$i]}")
+            fi
+        done
+    done
+}
+
+# Succeed if name $3 in extra directory $2 is a planned legacy source
+# ($1 = src) or destination ($1 = dst): equal names or the same entry
+extra_plan_has() {
+    local field="$1" extra="$2" name="$3" i other dir
+    dir="$CLAUDE_DIR/$extra"
+    for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
+        if [[ "${EXTRA_BASE[$i]}" != "$extra" ]]; then
+            continue
+        fi
+        if [[ "$field" == src ]]; then
+            other="${EXTRA_SRC[$i]}"
+        else
+            other="${EXTRA_DST[$i]}"
+        fi
+        if [[ "$other" == "$name" ]]; then
+            return 0
+        fi
+        if [[ -e "$dir/$other" && -e "$dir/$name" && "$dir/$other" -ef "$dir/$name" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Succeed if planned legacy migration $1 merges into an entry that stays
+extra_will_merge() {
+    local i="$1"
+    [[ -e "$CLAUDE_DIR/${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}" ]] && \
+        ! extra_plan_has src "${EXTRA_BASE[$i]}" "${EXTRA_DST[$i]}"
+}
+
+# Refuse the legacy plan before anything is changed: symlinked directories,
+# sources or destinations, aliased endpoints, and collisions that are not
+# directory-into-directory merges (a file and a directory, or two files)
+validate_extra_plan() {
+    local i base src dst
+    for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        src="$base/${EXTRA_SRC[$i]}"
+        dst="$base/${EXTRA_DST[$i]}"
+        if [[ -L "$base" ]]; then
+            log_error "Context directory is a symlink, refusing to write through it: $base"
+            return 1
+        fi
+        if [[ -L "$src" ]]; then
+            log_error "Legacy context entry is a symlink, refusing to migrate it: $src"
+            return 1
+        fi
+        if [[ -L "$dst" ]]; then
+            log_error "Destination legacy context entry is a symlink, refusing to write through it: $dst"
+            return 1
+        fi
+        if [[ -e "$dst" && "$src" -ef "$dst" ]]; then
+            log_error "Source and destination legacy context entries are the same: $src"
+            return 1
+        fi
+        if extra_will_merge "$i" && [[ ! -d "$src" || ! -d "$dst" ]]; then
+            log_error "Legacy context entry collides with an existing entry and both are not directories: $src -> $dst"
+            log_error "Refusing to migrate: nothing was changed"
+            return 1
+        fi
+    done
+}
+
+# Print the planned legacy migrations (for previews)
+print_extra_plan() {
+    local indent="$1" i slash
+    for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
+        slash=""
+        if [[ -d "$CLAUDE_DIR/${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}" ]]; then
+            slash="/"
+        fi
+        echo "$indent${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}$slash"
+        if extra_will_merge "$i"; then
+            echo "$indent  → ${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}$slash (exists, contents will be merged)"
+        else
+            echo "$indent  → ${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}$slash"
+        fi
+    done
+}
+
+# Apply the legacy plan like apply_history_plan: sources that are another
+# pair's destination in the same directory are staged first (phase A), then
+# every entry is renamed or merged (phase B). Every mv is journaled and
+# merges defer their rmdir, so rollback restores everything.
+apply_extra_plan() {
+    local i n stage k base src dst
+    local needs_stage=()
+    n=${#EXTRA_SRC[@]}
+    EXTRA_CUR=()
+    for ((i = 0; i < n; i++)); do
+        EXTRA_CUR+=("${EXTRA_SRC[$i]}")
+        if extra_plan_has dst "${EXTRA_BASE[$i]}" "${EXTRA_SRC[$i]}"; then
+            needs_stage+=(true)
+        else
+            needs_stage+=(false)
+        fi
+    done
+
+    for ((i = 0; i < n; i++)); do
+        if [[ "${needs_stage[$i]}" != true ]]; then
+            continue
+        fi
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        stage=".clamp-stage-$$-$i"
+        k=0
+        while [[ -e "$base/$stage" || -L "$base/$stage" ]]; do
+            k=$((k + 1))
+            stage=".clamp-stage-$$-$i-$k"
+        done
+        journal_mv "$base/${EXTRA_SRC[$i]}" "$base/$stage"
+        EXTRA_CUR[i]="$stage"
+        log_verbose "Staged ${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]} as $stage"
+    done
+
+    for ((i = 0; i < n; i++)); do
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        src="$base/${EXTRA_CUR[$i]}"
+        dst="$base/${EXTRA_DST[$i]}"
+        if [[ -L "$dst" ]]; then
+            log_error "Destination legacy context entry is a symlink, refusing to write through it: $dst"
+            return 1
+        fi
+        if [[ -d "$dst" && -d "$src" && ! -L "$src" ]]; then
+            log_info "Destination exists, merging contents: ${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}"
+            MERGE_COLLISIONS=0
+            _merge_dir_contents "$src" "$dst"
+            if [[ $MERGE_COLLISIONS -gt 0 ]]; then
+                log_warn "Legacy entry not empty after merge ($MERGE_COLLISIONS colliding entries kept): $src"
+            else
+                log_success "Merged legacy context entry: ${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}"
+            fi
+            continue
+        fi
+        if [[ -e "$dst" ]]; then
+            log_error "Destination legacy context entry already exists: $dst"
+            return 1
+        fi
+        journal_mv "$src" "$dst"
+        log_success "Moved legacy context entry: ${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}"
+    done
+}
+
+# Commit step for the legacy plan: a staged entry that still holds
+# colliding files gets its original name back, or a conflict name
+commit_extra_plan() {
+    local i base stage orig target k
+    for ((i = 0; i < ${#EXTRA_CUR[@]}; i++)); do
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        stage="${EXTRA_CUR[$i]}"
+        orig="${EXTRA_SRC[$i]}"
+        if [[ "$stage" == "$orig" ]] || [[ ! -e "$base/$stage" && ! -L "$base/$stage" ]]; then
+            continue
+        fi
+        target="$orig"
+        k=0
+        if [[ -e "$base/$target" || -L "$base/$target" ]]; then
+            target=".clamp-conflict-$$-$i"
+            while [[ -e "$base/$target" || -L "$base/$target" ]]; do
+                k=$((k + 1))
+                target=".clamp-conflict-$$-$i-$k"
+            done
+        fi
+        if mv "$base/$stage" "$base/$target" 2>/dev/null; then
+            log_warn "Colliding entries of ${EXTRA_BASE[$i]}/$orig kept in $base/$target"
+        else
+            log_warn "Colliding entries of ${EXTRA_BASE[$i]}/$orig kept in $base/$stage"
+        fi
+    done
+    EXTRA_CUR=()
+}
+
+# Delete context entries (relative to $CLAUDE_DIR), never through a symlink
+delete_context_entries() {
+    local rel path
+    for rel in "$@"; do
+        path="$CLAUDE_DIR/$rel"
+        if [[ -L "$path" ]]; then
+            log_warn "Skipping symlinked context entry: $path"
+            continue
+        fi
+        if [[ -e "$path" ]]; then
+            rm -rf -- "$path"
+        fi
+    done
+}
+
+# Restore session-linked context and legacy entries from an archive
+# extracted to $1. Only $2 = true writes; otherwise this counts what would
+# happen (dry run). $3 lists the archive's session IDs: only entries of
+# those sessions in known context directories are restored. Symlinks,
+# entries that contain a symlink and symlinked target directories are
+# refused, and an existing entry is always kept, never overwritten.
+restore_archived_context() {
+    local root="$1" apply="$2" ids="$3"
+    local sub dir base entry name id target extra
+    CONTEXT_RESTORE_NEW=0
+    CONTEXT_RESTORE_KEPT=0
+    LEGACY_RESTORE=()
+    for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        dir="$root/session-context/$sub"
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        base="$CLAUDE_DIR/$sub"
+        if [[ -L "$base" ]] || [[ -e "$base" && ! -d "$base" ]]; then
+            log_warn "Context directory is a symlink or not a directory, not restoring into it: $base"
+            continue
+        fi
+        for entry in "$dir"/* "$dir"/.[!.]*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            name="${entry##*/}"
+            id=$(context_entry_session "$sub" "$name")
+            if [[ -z "$id" ]] || ! valid_context_name "$name" || ! _list_has "$ids" "$id"; then
+                log_warn "Not restoring unexpected archive entry: session-context/$sub/$name"
+                continue
+            fi
+            if contains_symlink "$entry"; then
+                log_warn "Not restoring archive entry that is or contains a symlink: session-context/$sub/$name"
+                continue
+            fi
+            target="$base/$name"
+            if [[ -e "$target" || -L "$target" ]]; then
+                log_warn "Session context already exists, kept: $target"
+                CONTEXT_RESTORE_KEPT=$((CONTEXT_RESTORE_KEPT + 1))
+                continue
+            fi
+            CONTEXT_RESTORE_NEW=$((CONTEXT_RESTORE_NEW + 1))
+            if [[ "$apply" == true ]]; then
+                mkdir -p "$base"
+                UNPACK_CREATED+=("$target")
+                cp -Rp "$entry" "$target"
+            fi
+        done
+    done
+
+    if ! valid_encoded_name "$OLD_ENCODED" || ! valid_encoded_name "$NEW_ENCODED"; then
+        return 0
+    fi
+    for extra in "${EXTRA_DIRS[@]}"; do
+        entry="$root/extra-dirs/$extra/$OLD_ENCODED"
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        [[ ! -L "$root/extra-dirs/$extra" ]] || continue
+        base="$CLAUDE_DIR/$extra"
+        target="$base/$NEW_ENCODED"
+        if contains_symlink "$entry"; then
+            log_warn "Not restoring archive entry that is or contains a symlink: extra-dirs/$extra/$OLD_ENCODED"
+            continue
+        fi
+        if [[ -L "$base" ]] || [[ -e "$base" && ! -d "$base" ]]; then
+            log_warn "Context directory is a symlink or not a directory, not restoring into it: $base"
+            continue
+        fi
+        if [[ -e "$target" || -L "$target" ]]; then
+            log_warn "Legacy context entry already exists, kept: $target"
+            continue
+        fi
+        LEGACY_RESTORE+=("$extra/$NEW_ENCODED")
+        if [[ "$apply" == true ]]; then
+            mkdir -p "$base"
+            UNPACK_CREATED+=("$target")
+            cp -Rp "$entry" "$target"
+        fi
+    done
+}
+
 # Commit a migration once history.jsonl is updated. From here on it is not
 # rolled back: the journal and backup reference are cleared, directories
 # emptied by merges are removed (deepest first; one that still holds a
@@ -963,6 +1527,7 @@ commit_history_plan() {
         rmdir "${DEFERRED_RMDIRS[$i]}" 2>/dev/null || true
     done
     DEFERRED_RMDIRS=()
+    commit_extra_plan
 
     for ((i = 0; i < ${#PLAN_CUR[@]}; i++)); do
         stage="${PLAN_CUR[$i]}"
@@ -1031,7 +1596,7 @@ cleanup() {
 
     # Only perform rollback if an operation actually started modifying state
     local has_state_to_rollback=false
-    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 ]]; then
+    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 || ${#UNPACK_CREATED[@]} -gt 0 ]]; then
         has_state_to_rollback=true
     fi
 
@@ -1073,6 +1638,15 @@ cleanup() {
                 if [[ "$HISTORY_FOLDER_MOVED" == true && -d "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
                     rm -rf "$PROJECTS_DIR/$NEW_ENCODED"
                     log_info "Removed partially created session folder"
+                fi
+
+                # Remove context entries restored so far (never existing ones)
+                local i
+                for ((i = ${#UNPACK_CREATED[@]} - 1; i >= 0; i--)); do
+                    rm -rf -- "${UNPACK_CREATED[$i]}"
+                done
+                if [[ ${#UNPACK_CREATED[@]} -gt 0 ]]; then
+                    log_info "Removed restored context entries"
                 fi
                 ;;
             # remove and pack operations don't need additional rollback beyond history.jsonl
@@ -1469,6 +2043,10 @@ validate_move() {
     if ! validate_history_plan; then
         exit 1
     fi
+    build_extra_plan "$OLD_ENCODED" "$NEW_ENCODED"
+    if ! validate_extra_plan; then
+        exit 1
+    fi
 }
 
 # Validate inputs for remove operation
@@ -1479,6 +2057,34 @@ validate_remove() {
     if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         log_warn "No Claude history found for this project"
         log_warn "Looking for: $PROJECTS_DIR/$OLD_ENCODED"
+    fi
+    plan_remove_context
+}
+
+# Plan which context entries --remove deletes: session-linked entries of
+# the project's sessions that no other history folder references (a shared
+# session keeps its context), plus the project's legacy entries
+plan_remove_context() {
+    local ids id unshared=""
+    REMOVE_CONTEXT=()
+    REMOVE_CONTEXT_KEPT=0
+    REMOVE_EXTRAS=()
+    ids=$(session_ids_in "$PROJECTS_DIR/$OLD_ENCODED")
+    while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        if session_id_shared "$id" "$OLD_ENCODED"; then
+            REMOVE_CONTEXT_KEPT=$((REMOVE_CONTEXT_KEPT + 1))
+        else
+            unshared="${unshared}${unshared:+$'\n'}$id"
+        fi
+    done <<< "$ids"
+    collect_session_context "$unshared"
+    if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
+        REMOVE_CONTEXT=("${CONTEXT_ENTRIES[@]}")
+    fi
+    collect_legacy_extras "$OLD_ENCODED"
+    if [[ ${#LEGACY_ENTRIES[@]} -gt 0 ]]; then
+        REMOVE_EXTRAS=("${LEGACY_ENTRIES[@]}")
     fi
 }
 
@@ -1521,6 +2127,16 @@ validate_pack() {
         log_warn "No Claude history found for this project"
         log_warn "Looking for: $PROJECTS_DIR/$OLD_ENCODED"
         echo "The project will be packed but without session history."
+    fi
+
+    # Session-linked context of the project's sessions and legacy entries
+    collect_session_context "$(session_ids_in "$PROJECTS_DIR/$OLD_ENCODED")"
+    if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
+        PACK_CONTEXT=("${CONTEXT_ENTRIES[@]}")
+    fi
+    collect_legacy_extras "$OLD_ENCODED"
+    if [[ ${#LEGACY_ENTRIES[@]} -gt 0 ]]; then
+        PACK_EXTRAS=("${LEGACY_ENTRIES[@]}")
     fi
 }
 
@@ -1697,6 +2313,13 @@ show_preview_move() {
         echo ""
     fi
 
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        echo "Legacy Per-Project Directories (in $CLAUDE_DIR):"
+        print_extra_plan "  "
+        echo ""
+    fi
+    print_context_stays_linked "$OLD_ENCODED" "Session-Linked Context:" blank
+
     if [[ ${#PLAN_DST[@]} -gt 0 || -d "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
         echo "Session transcript paths will be updated where references match."
         echo ""
@@ -1755,6 +2378,25 @@ show_preview_remove() {
     fi
     echo ""
 
+    if [[ ${#REMOVE_CONTEXT[@]} -gt 0 || $REMOVE_CONTEXT_KEPT -gt 0 ]]; then
+        echo "Session-Linked Context to DELETE:"
+        if [[ ${#REMOVE_CONTEXT[@]} -gt 0 ]]; then
+            echo "  ${#REMOVE_CONTEXT[@]} item(s) for $(context_session_count "${REMOVE_CONTEXT[@]}") session(s)"
+            print_context_summary "    " "${REMOVE_CONTEXT[@]}"
+        else
+            echo "  (none)"
+        fi
+        if [[ $REMOVE_CONTEXT_KEPT -gt 0 ]]; then
+            echo "  Kept: $REMOVE_CONTEXT_KEPT session(s) also referenced by another project folder"
+        fi
+        echo ""
+    fi
+    if [[ ${#REMOVE_EXTRAS[@]} -gt 0 ]]; then
+        echo "Legacy Per-Project Directories to DELETE:"
+        print_legacy_entries "  " "${REMOVE_EXTRAS[@]}"
+        echo ""
+    fi
+
     # Count history.jsonl entries to remove
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
@@ -1796,6 +2438,18 @@ show_preview_pack() {
         echo "  (no history folder found)"
     fi
     echo ""
+
+    if [[ ${#PACK_CONTEXT[@]} -gt 0 ]]; then
+        echo "Session-Linked Context to Include:"
+        echo "  ${#PACK_CONTEXT[@]} item(s) for $(context_session_count "${PACK_CONTEXT[@]}") session(s)"
+        print_context_summary "    " "${PACK_CONTEXT[@]}"
+        echo ""
+    fi
+    if [[ ${#PACK_EXTRAS[@]} -gt 0 ]]; then
+        echo "Legacy Per-Project Directories to Include:"
+        print_legacy_entries "  " "${PACK_EXTRAS[@]}"
+        echo ""
+    fi
 
     # Count history.jsonl entries
     if [[ -f "$HISTORY_FILE" ]]; then
@@ -1871,6 +2525,37 @@ show_preview_unpack() {
     if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
         echo "Session transcript paths will be updated where references match."
         echo ""
+    fi
+
+    # Session-linked context and legacy entries (older archives have
+    # neither): extract only those parts to preview them
+    local listing ids members=()
+    listing=$(archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null | sed 's|^\./||') || true
+    if printf '%s\n' "$listing" | grep -q '^session-context/'; then
+        members+=(session-context)
+    fi
+    if printf '%s\n' "$listing" | grep -q '^extra-dirs/'; then
+        members+=(extra-dirs)
+    fi
+    if [[ ${#members[@]} -gt 0 ]]; then
+        archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}" 2>/dev/null || true
+        ids=$(printf '%s\n' "$listing" | sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' | while IFS= read -r id; do
+            if valid_context_name "$id"; then printf '%s\n' "$id"; fi
+        done | sort -u)
+        restore_archived_context "$TEMP_DIR" false "$ids"
+        if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
+            echo "Session-Linked Context:"
+            echo "  $CONTEXT_RESTORE_NEW item(s) to restore, $CONTEXT_RESTORE_KEPT already present (kept)"
+            echo ""
+        fi
+        if [[ ${#LEGACY_RESTORE[@]} -gt 0 ]]; then
+            echo "Legacy Per-Project Directories to restore (in $CLAUDE_DIR):"
+            local rel
+            for rel in "${LEGACY_RESTORE[@]}"; do
+                echo "  $rel/"
+            done
+            echo ""
+        fi
     fi
 
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
@@ -1977,6 +2662,12 @@ execute_move() {
         log_info "Migrating history folders..."
         apply_history_plan
     fi
+    # Legacy encoded-path entries (file-history/, todos/, shell-snapshots/,
+    # debug/). Session-linked context keeps its session IDs and stays put.
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        log_info "Migrating legacy context entries..."
+        apply_extra_plan
+    fi
 
     # Step 4: Rewrite path references in session transcripts.
     rewrite_paths_in_session_jsonls "$SOURCE_ABS" "$DEST_ABS"
@@ -2025,6 +2716,22 @@ execute_remove() {
         log_success "Deleted session folder"
     fi
 
+    # Step 3b: Delete session-linked context of unshared sessions and the
+    # project's legacy entries (planned in validate_remove). Global shell
+    # snapshots are never part of either list.
+    if [[ ${#REMOVE_CONTEXT[@]} -gt 0 ]]; then
+        log_info "Deleting session-linked context..."
+        delete_context_entries "${REMOVE_CONTEXT[@]}"
+        log_success "Deleted ${#REMOVE_CONTEXT[@]} session-linked context item(s)"
+    fi
+    if [[ $REMOVE_CONTEXT_KEPT -gt 0 ]]; then
+        log_info "Kept context of $REMOVE_CONTEXT_KEPT session(s) referenced by another project folder"
+    fi
+    if [[ ${#REMOVE_EXTRAS[@]} -gt 0 ]]; then
+        delete_context_entries "${REMOVE_EXTRAS[@]}"
+        log_success "Deleted ${#REMOVE_EXTRAS[@]} legacy context entr(ies)"
+    fi
+
     # Step 4: Delete project folder
     log_info "Deleting project folder..."
     rm -rf "$SOURCE_ABS"
@@ -2061,6 +2768,44 @@ execute_pack() {
         mkdir -p "$TEMP_DIR/sessions"
     fi
 
+    # Step 2b: Copy session-linked context and legacy entries. Entries that
+    # contain a symlink are skipped: an archive never carries one.
+    local rel packed_context=() packed_extras=()
+    if [[ ${#PACK_CONTEXT[@]} -gt 0 ]]; then
+        log_info "Copying session-linked context..."
+        for rel in "${PACK_CONTEXT[@]}"; do
+            if contains_symlink "$CLAUDE_DIR/$rel"; then
+                log_warn "Skipping session context that contains a symlink: $CLAUDE_DIR/$rel"
+                continue
+            fi
+            mkdir -p "$TEMP_DIR/session-context/${rel%/*}"
+            cp -Rp "$CLAUDE_DIR/$rel" "$TEMP_DIR/session-context/$rel"
+            packed_context+=("$rel")
+        done
+        log_success "Copied ${#packed_context[@]} session-linked context item(s)"
+    fi
+    if [[ ${#PACK_EXTRAS[@]} -gt 0 ]]; then
+        for rel in "${PACK_EXTRAS[@]}"; do
+            if contains_symlink "$CLAUDE_DIR/$rel"; then
+                log_warn "Skipping legacy context entry that contains a symlink: $CLAUDE_DIR/$rel"
+                continue
+            fi
+            mkdir -p "$TEMP_DIR/extra-dirs/${rel%/*}"
+            cp -Rp "$CLAUDE_DIR/$rel" "$TEMP_DIR/extra-dirs/$rel"
+            packed_extras+=("$rel")
+        done
+        log_success "Copied ${#packed_extras[@]} legacy context entr(ies)"
+    fi
+    local context_sessions=0 extras_json=""
+    if [[ ${#packed_context[@]} -gt 0 ]]; then
+        context_sessions=$(context_session_count "${packed_context[@]}")
+    fi
+    if [[ ${#packed_extras[@]} -gt 0 ]]; then
+        for rel in "${packed_extras[@]}"; do
+            extras_json="${extras_json}${extras_json:+, }\"${rel%%/*}\""
+        done
+    fi
+
     # Step 3: Extract history entries
     log_info "Extracting history entries..."
     if [[ -f "$HISTORY_FILE" ]]; then
@@ -2082,7 +2827,9 @@ execute_pack() {
   "pack_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "original_path": "$(json_escape_string "$SOURCE_ABS")",
   "encoded_path": "$OLD_ENCODED",
-  "project_name": "$(json_escape_string "$project_name")"
+  "project_name": "$(json_escape_string "$project_name")",
+  "session_context": {"sessions": $context_sessions, "entries": ${#packed_context[@]}},
+  "legacy_extra_dirs": [$extras_json]
 }
 EOF
     log_success "Created manifest"
@@ -2093,7 +2840,14 @@ EOF
     if [[ -e "$ARCHIVE_PATH" && "$FORCE" == true ]]; then
         rm -f "$ARCHIVE_PATH"
     fi
-    archive_tar -czf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json project sessions history-entries.jsonl
+    local members=(manifest.json project sessions history-entries.jsonl)
+    if [[ -d "$TEMP_DIR/session-context" ]]; then
+        members+=(session-context)
+    fi
+    if [[ -d "$TEMP_DIR/extra-dirs" ]]; then
+        members+=(extra-dirs)
+    fi
+    archive_tar -czf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}"
     log_success "Created archive"
 
     # Clean up temp directory
@@ -2169,6 +2923,18 @@ execute_unpack() {
             rewrite_paths_in_session_jsonls "$original_path" "$DEST_ABS"
         fi
         log_success "Copied session folder"
+    fi
+
+    # Step 6b: Restore session-linked context and legacy entries. Session
+    # IDs do not change, so restored context is linked again; existing
+    # entries are kept.
+    if [[ -d "$TEMP_DIR/session-context" || -d "$TEMP_DIR/extra-dirs" ]]; then
+        log_info "Restoring session-linked context..."
+        restore_archived_context "$TEMP_DIR" true "$(session_ids_in "$TEMP_DIR/sessions")"
+        log_success "Restored $CONTEXT_RESTORE_NEW session-linked context item(s) and ${#LEGACY_RESTORE[@]} legacy context entr(ies)"
+        if [[ $CONTEXT_RESTORE_KEPT -gt 0 ]]; then
+            log_warn "Kept $CONTEXT_RESTORE_KEPT existing session-linked context item(s)"
+        fi
     fi
 
     # Step 7: Append history entries with updated paths
@@ -2677,6 +3443,21 @@ execute_info() {
     fi
     echo ""
 
+    # Session-linked context (keyed by session ID) and legacy entries
+    collect_session_context "$(session_ids_in "$PROJECTS_DIR/$encoded")"
+    if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
+        echo "Session-linked context ($(context_session_count "${CONTEXT_ENTRIES[@]}") session(s), keyed by session ID):"
+        print_context_summary "  " "${CONTEXT_ENTRIES[@]}"
+    else
+        echo "Session-linked context: none found"
+    fi
+    collect_legacy_extras "$encoded"
+    if [[ ${#LEGACY_ENTRIES[@]} -gt 0 ]]; then
+        echo "Legacy per-project directories (in $CLAUDE_DIR):"
+        print_legacy_entries "  " "${LEGACY_ENTRIES[@]}"
+    fi
+    echo ""
+
     # History entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
@@ -2727,6 +3508,10 @@ execute_fix_explicit() {
     if ! validate_history_plan; then
         return 1
     fi
+    build_extra_plan "$old_encoded" "$new_encoded"
+    if ! validate_extra_plan; then
+        return 1
+    fi
 
     if [[ "$old_encoded" == "$new_encoded" ]]; then
         # Different paths can share an encoding (e.g. my_app and my-app);
@@ -2756,6 +3541,14 @@ execute_fix_explicit() {
         echo "Note: some old and new session folder names overlap; those folders"
         echo "      are moved through a temporary staging name inside $PROJECTS_DIR"
     fi
+
+    # Legacy encoded-path entries; session-linked context stays linked
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        echo "Legacy per-project directories (in $CLAUDE_DIR):"
+        print_extra_plan "  "
+        changes=1
+    fi
+    print_context_stays_linked "$old_encoded" "Session-linked context:"
 
     if transcript_targets_exist "$old_path" "$new_path" "$new_encoded"; then
         echo "Session transcript paths will be updated where references match."
@@ -2819,6 +3612,9 @@ execute_fix_explicit() {
     # Rename or merge the root and nested session folders
     if [[ ${#PLAN_SRC[@]} -gt 0 ]]; then
         apply_history_plan
+    fi
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        apply_extra_plan
     fi
 
     rewrite_paths_in_session_jsonls "$old_path" "$new_path"
