@@ -2095,7 +2095,7 @@ assert_output_has() {
     local output="$1"
     local needle="$2"
     local msg="$3"
-    if ! printf '%s\n' "$output" | grep -qF -- "$needle"; then
+    if ! grep -qF -- "$needle" <<< "$output"; then
         echo "  Assertion failed: $msg"
         printf '%s\n' "$output" | sed 's/^/    /'
         return 1
@@ -3619,6 +3619,298 @@ test_prune_keeps_context_dirs() {
         "Prune must never touch context directories" || return 1
 }
 
+# Assert that command output does not contain a fixed string
+assert_output_lacks() {
+    local output="$1"
+    local needle="$2"
+    local msg="$3"
+    if grep -qF -- "$needle" <<< "$output"; then
+        echo "  Assertion failed: $msg"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
+# /work/proj/api and /work/proj-api share one encoded name. Only the sibling
+# is indexed and owns the legacy entries; no history folder exists.
+test_context_shared_root_legacy_only() {
+    local nested="$TEST_DIR/work/proj/api" sibling="$TEST_DIR/work/proj-api"
+    local dest="$TEST_DIR/work/dest" archive="$TEST_DIR/api.claudepack" enc output
+    mkdir -p "$nested" "$sibling"
+    enc=$(encode_path "$sibling")
+    assert_eq "$(encode_path "$nested")" "$enc" "Fixture: both paths must share one encoded name" || return 1
+    index_project "$sibling"
+    add_legacy_extras "$enc" sibling
+
+    assert_refused_before_writes "remove must refuse a root shared with a live sibling" \
+        "$SCRIPT" --remove "$nested" -f || return 1
+    assert_refused_before_writes "move must refuse a root shared with a live sibling" \
+        "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_refused_before_writes "pack must refuse a root shared with a live sibling" \
+        "$SCRIPT" --pack "$nested" "$archive" -f || return 1
+    assert_not_exists "$archive" "No archive may be written for an ambiguous root" || return 1
+    mv "$nested" "$dest"
+    assert_refused_before_writes "fix must refuse a root shared with a live sibling" \
+        "$SCRIPT" --fix --from "$nested" --to "$dest" -f || return 1
+    mv "$dest" "$nested"
+
+    output=$("$SCRIPT" --info "$nested" 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "ambiguous owner" "Info should flag the shared encoded name" || return 1
+    assert_output_has "$output" "$sibling" "Info should name the competing project" || return 1
+    assert_legacy_extras "$enc" sibling || return 1
+    assert_dir_exists "$sibling" || return 1
+
+    # Without a competing live owner the nested path moves cleanly
+    rm -rf "$sibling"
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+    "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_legacy_extras "$(encode_path "$dest")" sibling || return 1
+    assert_no_legacy_extras "$enc" || return 1
+}
+
+# Both paths are indexed and both have transcripts in the one shared folder
+test_context_shared_root_dual_indexed() {
+    local nested="$TEST_DIR/work/proj/api" sibling="$TEST_DIR/work/proj-api"
+    local dest="$TEST_DIR/work/dest" archive="$TEST_DIR/api.claudepack" enc output
+    mkdir -p "$nested" "$sibling"
+    enc=$(encode_path "$sibling")
+    add_session "$enc" "$nested" "$CTX_A.jsonl"
+    add_session "$enc" "$sibling" "$CTX_B.jsonl"
+    index_project "$nested"
+    index_project "$sibling"
+    add_session_context "$CTX_A" a
+    add_session_context "$CTX_B" b
+    add_legacy_extras "$enc" sibling
+
+    assert_refused_before_writes "remove must refuse a shared history folder" \
+        "$SCRIPT" --remove "$nested" -f || return 1
+    assert_refused_before_writes "move must refuse a shared history folder" \
+        "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_refused_before_writes "pack must refuse a shared history folder" \
+        "$SCRIPT" --pack "$nested" "$archive" -f || return 1
+    assert_not_exists "$archive" "No archive may be written for an ambiguous root" || return 1
+    mv "$nested" "$dest"
+    assert_refused_before_writes "fix must refuse a shared history folder" \
+        "$SCRIPT" --fix --from "$nested" --to "$dest" -f || return 1
+    mv "$dest" "$nested"
+
+    output=$("$SCRIPT" --info "$nested" 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "ambiguous owner" "Info should flag the shared history folder" || return 1
+    assert_session_context "$CTX_A" present || return 1
+    assert_session_context "$CTX_B" present || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$enc/$CTX_B.jsonl" || return 1
+    assert_legacy_extras "$enc" sibling || return 1
+}
+
+# A same-encoding rename (my_app -> my-app) has no competing owner: the
+# destination itself never competes
+test_context_same_encoding_fix_not_refused() {
+    local old="$TEST_DIR/work/my_app" new="$TEST_DIR/work/my-app" enc
+    mkdir -p "$old"
+    enc=$(encode_path "$old")
+    add_session "$enc" "$old" "$CTX_A.jsonl"
+    index_project "$old"
+    add_legacy_extras "$enc" same
+    mv "$old" "$new"
+
+    "$SCRIPT" --fix --from "$old" --to "$new" -f || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new\"" "The index should follow the rename" || return 1
+    assert_legacy_extras "$enc" same || return 1
+}
+
+# More session IDs than a pipe buffer holds, with the context's session
+# sorting first: membership checks must not die of SIGPIPE under pipefail
+test_context_unpack_large_session_list() {
+    local proj="$TEST_DIR/work/proj" new="$TEST_DIR/work/restored"
+    local archive="$TEST_DIR/big.claudepack" enc i id output
+    mkdir -p "$proj"
+    enc=$(encode_path "$proj")
+    add_session "$enc" "$proj" "$CTX_A.jsonl"
+    index_project "$proj"
+    for ((i = 0; i < 3000; i++)); do
+        printf -v id 'f%07d-aaaa-4bbb-8ccc-000000000001' "$i"
+        printf '{}\n' > "$MOCK_CLAUDE_DIR/projects/$enc/$id.jsonl"
+    done
+    mkdir -p "$MOCK_CLAUDE_DIR/debug"
+    echo roundtrip > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+    "$SCRIPT" --pack "$proj" "$archive" -f > /dev/null 2>&1 || return 1
+    assert_output_has "$(list_archive "$archive")" "session-context/debug/$CTX_A.txt" "The log should be packed" || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "1 item(s) to restore" "Preview should count the log" || return 1
+    assert_output_lacks "$output" "unexpected" "Preview must not call the log unexpected" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "unexpected" "Unpack must not call the log unexpected" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" roundtrip "The log should be restored" || return 1
+}
+
+# Top-level session-context/ and extra-dirs/ members that are symlinks are
+# never followed, in the preview or the restore
+test_context_unpack_refuses_symlinked_roots() {
+    local stage="$TEST_DIR/linkpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local output new_enc
+    new_enc=$(encode_path "$new")
+    stage_minimal_archive "$stage" "$old"
+    mkdir -p "$TEST_DIR/outside-ctx/debug" "$TEST_DIR/outside-legacy/debug"
+    echo outside > "$TEST_DIR/outside-ctx/debug/$CTX_A.txt"
+    echo outside > "$TEST_DIR/outside-legacy/debug/$(encode_path "$old")"
+    make_test_symlink "$TEST_DIR/outside-ctx" "$stage/session-context" || return $?
+    make_test_symlink "$TEST_DIR/outside-legacy" "$stage/extra-dirs" || return $?
+    write_archive "$stage" "$TEST_DIR/link.claudepack" "$old"
+
+    output=$("$SCRIPT" --unpack "$TEST_DIR/link.claudepack" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "to restore" "Preview must not count context behind a symlinked root" || return 1
+    assert_output_lacks "$output" "debug/$new_enc" "Preview must not list legacy entries behind a symlinked root" || return 1
+
+    output=$("$SCRIPT" --unpack "$TEST_DIR/link.claudepack" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "symlink" "Unpack should warn about the symlinked root" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "Context behind a symlinked root must not be restored" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$new_enc" "Legacy entries behind a symlinked root must not be restored" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" "The rest of the archive should unpack" || return 1
+}
+
+# Replace a staged or local <id>.jsonl with a directory or a dangling symlink
+make_fake_transcript() {
+    local kind="$1" path="$2"
+    rm -rf "$path"
+    if [[ "$kind" == dir ]]; then
+        mkdir -p "$path"
+    else
+        make_test_symlink absent "$path"
+    fi
+}
+
+# Only a regular transcript proves that a session belongs to the project
+test_context_fake_transcripts_not_evidence() {
+    local proj="$TEST_DIR/work/proj" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local kind enc stage output rc
+    enc=$(encode_path "$proj")
+    for kind in dir link; do
+        # Local history folder: info, pack and remove
+        mkdir -p "$proj" "$MOCK_CLAUDE_DIR/projects/$enc" "$MOCK_CLAUDE_DIR/debug"
+        index_project "$proj"
+        rc=0
+        make_fake_transcript "$kind" "$MOCK_CLAUDE_DIR/projects/$enc/$CTX_A.jsonl" || rc=$?
+        [[ $rc -eq 0 ]] || return $rc
+        echo local > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+        output=$("$SCRIPT" --info "$proj" 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "Session-linked context: none found" "Info must not count a fake $kind transcript" || return 1
+        "$SCRIPT" --pack "$proj" "$TEST_DIR/$kind.claudepack" -f > /dev/null 2>&1 || return 1
+        assert_output_lacks "$(list_archive "$TEST_DIR/$kind.claudepack")" "session-context/" \
+            "Pack must not include context for a fake $kind transcript" || return 1
+        "$SCRIPT" --remove "$proj" -f > /dev/null 2>&1 || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" local \
+            "Remove must keep context of a fake $kind transcript" || return 1
+        rm -f "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+        # Archive: a fake transcript does not authorize a restore
+        stage="$TEST_DIR/fake-$kind"
+        stage_minimal_archive "$stage" "$old"
+        rc=0
+        make_fake_transcript "$kind" "$stage/sessions/$CTX_A.jsonl" || rc=$?
+        [[ $rc -eq 0 ]] || return $rc
+        mkdir -p "$stage/session-context/debug"
+        echo archived > "$stage/session-context/debug/$CTX_A.txt"
+        write_archive "$stage" "$TEST_DIR/fake-$kind.claudepack" "$old"
+        output=$("$SCRIPT" --unpack "$TEST_DIR/fake-$kind.claudepack" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_lacks "$output" "1 item(s) to restore" "Preview must not count context of a fake $kind transcript" || return 1
+        output=$("$SCRIPT" --unpack "$TEST_DIR/fake-$kind.claudepack" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "Unpack must not restore context of a fake $kind transcript" || return 1
+        rm -rf "$new" "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")"
+    done
+}
+
+# A session also referenced from a folder whose name starts with two dots
+# keeps its context on remove (transcript and subagent folder forms)
+test_context_remove_keeps_dotdot_shared_session() {
+    local form owner
+    for form in transcript subdir; do
+        setup_context_project
+        owner="$MOCK_CLAUDE_DIR/projects/..other"
+        rm -rf "$owner"
+        mkdir -p "$owner"
+        if [[ "$form" == transcript ]]; then
+            echo '{}' > "$owner/$CTX_A.jsonl"
+        else
+            mkdir -p "$owner/$CTX_A"
+        fi
+        "$SCRIPT" --remove "$CTX_PROJ" -f > /dev/null 2>&1 || return 1
+        assert_session_context "$CTX_A" present || { echo "  ($form form in ..other)"; return 1; }
+        assert_session_context "$CTX_B" absent || return 1
+        assert_dir_exists "$owner" || return 1
+        rm -rf "$owner"
+    done
+}
+
+# Entries that contain a symlink are skipped already in the pack plan, so
+# the preview counts exactly what the archive will hold
+test_context_pack_preview_skips_symlinks() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" output
+    make_test_symlink 1.json "$MOCK_CLAUDE_DIR/tasks/$CTX_A/link" || return $?
+
+    output=$("$SCRIPT" --pack "$CTX_PROJ" "$archive" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "contains a symlink" "Preview should warn about the skipped entry" || return 1
+    assert_output_has "$output" "11 item(s) for 2 session(s)" "Preview should not count the skipped entry" || return 1
+    assert_output_has "$output" "tasks: 1 item(s)" "Preview should count only the safe tasks entry" || return 1
+
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    assert_output_has "$(cd "$TEST_DIR" && tar -xzOf ctx.claudepack manifest.json)" '"entries": 11' \
+        "The manifest should match the preview" || return 1
+}
+
+# A failed unpack removes the context it restored and the context parent
+# directories it created, and nothing else
+test_context_unpack_rollback_removes_new_parents() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" before
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+
+    # Pre-existing parents (debug/, shell-snapshots/) with entries to keep;
+    # file-history/, todos/, tasks/ and session-env/ do not exist yet
+    rm -rf "$MOCK_CLAUDE_DIR/file-history" "$MOCK_CLAUDE_DIR/todos" "$MOCK_CLAUDE_DIR/tasks" \
+        "$MOCK_CLAUDE_DIR/session-env" "$MOCK_CLAUDE_DIR/debug/$CTX_ENC" \
+        "$MOCK_CLAUDE_DIR/shell-snapshots/$CTX_ENC" "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt"
+    echo local > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+    # Force a failure after the context restore: appending to the history
+    # index fails when it is a directory (also as root)
+    rm "$MOCK_CLAUDE_DIR/history.jsonl"
+    mkdir "$MOCK_CLAUDE_DIR/history.jsonl"
+    before=$(snapshot_claude)
+
+    if "$SCRIPT" --unpack "$archive" "$new" -f; then
+        echo "  Assertion failed: unpack should fail when the history index cannot be written"
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Rollback should restore the Claude dir byte for byte, without new empty parents" || return 1
+    assert_not_exists "$new" || return 1
+}
+
+# The unpack preview shows a regular legacy file without a trailing slash
+test_context_unpack_preview_regular_legacy_file() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" new_enc output
+    new_enc=$(encode_path "$new")
+    echo "legacy log" > "$MOCK_CLAUDE_DIR/debug/$CTX_ENC"
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_ENC"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -qx -- "  debug/$new_enc" <<< "$output"; then
+        echo "  Assertion failed: a regular legacy file must be shown without a trailing slash"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+    "$SCRIPT" --unpack "$archive" "$new" -f > /dev/null 2>&1 || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$new_enc" 2>/dev/null)" "legacy log" "The legacy file should be restored" || return 1
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -3797,6 +4089,17 @@ main() {
         test_context_unpack_refuses_unsafe_entries
         test_context_info
         test_prune_keeps_context_dirs
+        # QA v1 regressions (issue #5)
+        test_context_shared_root_legacy_only
+        test_context_shared_root_dual_indexed
+        test_context_same_encoding_fix_not_refused
+        test_context_unpack_large_session_list
+        test_context_unpack_refuses_symlinked_roots
+        test_context_fake_transcripts_not_evidence
+        test_context_remove_keeps_dotdot_shared_session
+        test_context_pack_preview_skips_symlinks
+        test_context_unpack_rollback_removes_new_parents
+        test_context_unpack_preview_regular_legacy_file
     )
 
     # Run specific test or all tests
