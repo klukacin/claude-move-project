@@ -22,7 +22,7 @@ encode_path() {
         clamp_helper encode_path "$1"
     else
         local path="$1"
-        echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
+        printf '%s\n' "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
     fi
 }
 
@@ -3088,26 +3088,92 @@ issue11_paths() {
     I11_APP="$TEST_DIR/My  Projects/My_App.v1/sub dir"
 }
 
-# Print the arguments a printed shell command line passes to cd, clamp and
-# mkdir, one per line, after replacing <placeholders> with PLACEHOLDER.
+# Record one call of a stubbed command: its name, argument count and every
+# argument in brackets, so empty and trailing arguments stay visible.
+hint_call() {
+    local name="$1" arg
+    shift
+    printf 'call %s argc=%s\n' "$name" "$#"
+    for arg in "$@"; do
+        printf '  [%s]\n' "$arg"
+    done
+}
+
+# Run a printed shell command line against stubs and print every call it
+# makes (hint_call format), then "status=<exit status>". Only cd, clamp,
+# mkdir and claude are stubbed and PATH is emptied, so any other command is
+# not found. Placeholders are replaced only at the fixed positions clamp
+# prints them (a leading "--from <old-path>", a trailing "<new-path>" or
+# "<destination>"), never inside quoted text. Returns 1, without running
+# anything, for a line that does not start with a stubbed command.
 hint_args() {
     local cmd="$1"
-    cmd=$(printf '%s\n' "$cmd" | sed -e 's/^ *//' -e 's/<[a-z-]*>/PLACEHOLDER/g')
+    cmd="${cmd#"${cmd%%[! ]*}"}"
+    cmd="${cmd/#clamp --fix --from <old-path> /clamp --fix --from PLACEHOLDER }"
+    cmd="${cmd/% --to <new-path>/ --to PLACEHOLDER}"
+    cmd="${cmd/% <destination>/ PLACEHOLDER}"
+    case "$cmd" in
+        'cd '*|'clamp '*|'mkdir '*) ;;
+        *)
+            printf 'unexpected command line: %s\n' "$cmd"
+            return 1
+            ;;
+    esac
     (
-        cd() { printf '%s\n' "$@"; }
-        clamp() { printf '%s\n' "$@"; }
-        mkdir() { printf '%s\n' "$@"; }
-        claude() { :; }
-        eval "$cmd"
+        cd() { hint_call cd "$@"; }
+        clamp() { hint_call clamp "$@"; }
+        mkdir() { hint_call mkdir "$@"; }
+        claude() { hint_call claude "$@"; }
+        PATH=/nonexistent
+        status=0
+        eval "$cmd" || status=$?
+        printf 'status=%s\n' "$status"
     )
 }
 
+# Assert that printed command line $1 makes exactly the calls described by
+# the remaining arguments, one "name arg..." word list per call, joined
+# with ";;" (e.g. cd /x ";;" claude --continue), and exits 0.
+assert_hint() {
+    local line="$1" msg="$2" actual expected="" call=()
+    shift 2
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == ";;" ]]; then
+            expected="$expected$(hint_call "${call[@]}")"$'\n'
+            call=()
+        else
+            call+=("$1")
+        fi
+        shift
+    done
+    if [[ ${#call[@]} -gt 0 ]]; then
+        expected="$expected$(hint_call "${call[@]}")"$'\n'
+    fi
+    expected="${expected}status=0"
+    if ! actual=$(hint_args "$line"); then
+        echo "  Assertion failed: $msg"
+        printf '    %s\n' "$actual"
+        return 1
+    fi
+    if [[ "$actual" != "$expected" ]]; then
+        echo "  Assertion failed: $msg"
+        echo "    Command line: $line"
+        diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") | sed 's/^/    /'
+        return 1
+    fi
+}
+
 # Assert that output $1 has a line equal to $2 once colors and leading
-# spaces are removed.
+# spaces are removed. $2 must be a single line.
 assert_output_line() {
     local output="$1"
     local line="$2"
     local msg="$3"
+    if [[ "$line" == *$'\n'* ]]; then
+        echo "  Assertion failed: $msg"
+        echo "    Expected line contains a newline: $line"
+        return 1
+    fi
     if ! printf '%s\n' "$output" | sed -e "s/$(printf '\033')\\[[0-9;]*m//g" -e 's/^ *//' | grep -qFx -- "$line"; then
         echo "  Assertion failed: $msg"
         echo "    Missing line: $line"
@@ -3121,9 +3187,12 @@ line_after() {
     printf '%s\n' "$1" | grep -F -A1 -- "$2" | sed -n 2p
 }
 
-# Print the rest of the first output line containing $2, after $2.
+# Print the rest of the first output line containing $2, after the first
+# occurrence of $2.
 text_after() {
-    printf '%s\n' "$1" | grep -F -- "$2" | head -1 | sed "s/^.*$(printf '%s' "$2" | sed 's/[]\/.*^$[]/\\&/g')//"
+    local line
+    line=$(printf '%s\n' "$1" | grep -F -- "$2" | head -1)
+    printf '%s\n' "${line#*"$2"}"
 }
 
 # Bug: printed command lines left paths with spaces and shell characters
@@ -3134,45 +3203,48 @@ test_printed_commands_quote_paths() {
     create_mock_project "$src"
 
     output=$("$SCRIPT" "$src" "$dest" -f) || return 1
-    assert_eq "$(hint_args "$(line_after "$output" 'Resume your session with:')")" "$dest" \
-        'Move must print a cd command that reaches the destination' || return 1
+    assert_hint "$(line_after "$output" 'Resume your session with:')" \
+        'Move must print a cd command that reaches the destination and resumes' \
+        cd "$dest" ';;' claude --continue || return 1
 
     mv "$dest" "$src"
     output=$("$SCRIPT" --fix --from "$dest" --to "$src" -f) || return 1
-    assert_eq "$(hint_args "$(line_after "$output" 'Resume your session with:')")" "$src" \
-        'Fix must print a cd command that reaches the project' || return 1
+    assert_hint "$(line_after "$output" 'Resume your session with:')" \
+        'Fix must print a cd command that reaches the project and resumes' \
+        cd "$src" ';;' claude --continue || return 1
 
     output=$("$SCRIPT" --pack "$src" "$archive" -f) || return 1
-    assert_eq "$(hint_args "$(line_after "$output" 'To unpack on another machine:')")" \
-        "$(printf '%s\n' --unpack "$archive" PLACEHOLDER)" \
-        'Pack must print an unpack command with the archive as one argument' || return 1
+    assert_hint "$(line_after "$output" 'To unpack on another machine:')" \
+        'Pack must print an unpack command with the archive as one argument' \
+        clamp --unpack "$archive" PLACEHOLDER || return 1
 
     output=$("$SCRIPT" --unpack "$archive" "$base/restored app" -f) || return 1
-    assert_eq "$(hint_args "$(line_after "$output" 'Resume your session with:')")" "$base/restored app" \
-        'Unpack must print a cd command that reaches the restored project' || return 1
+    assert_hint "$(line_after "$output" 'Resume your session with:')" \
+        'Unpack must print a cd command that reaches the restored project and resumes' \
+        cd "$base/restored app" ';;' claude --continue || return 1
 
     if output=$("$SCRIPT" "$src" "$base/missing dir/x" -f 2>&1); then
         echo '  Assertion failed: move into a missing parent should fail'
         return 1
     fi
-    assert_eq "$(hint_args "$(text_after "$output" 'Create it first with: ')")" \
-        "$(printf '%s\n' -p "$base/missing dir")" \
-        'The mkdir hint must create the missing parent' || return 1
+    assert_hint "$(text_after "$output" 'Create it first with: ')" \
+        'The mkdir hint must create the missing parent' \
+        mkdir -p "$base/missing dir" || return 1
 
     mkdir -p "$base/new home/lonely app"
     if output=$("$SCRIPT" --fix "$base/new home/lonely app" 2>&1); then
         echo '  Assertion failed: --fix without a candidate should fail'
         return 1
     fi
-    assert_eq "$(hint_args "$(text_after "$output" 'Try: ')")" \
-        "$(printf '%s\n' --fix --from PLACEHOLDER --to "$base/new home/lonely app")" \
-        'The --fix hint must name the new path as one argument' || return 1
+    assert_hint "$(text_after "$output" 'Try: ')" \
+        'The --fix hint must name the new path as one argument' \
+        clamp --fix --from PLACEHOLDER --to "$base/new home/lonely app" || return 1
 
     index_project "$base/gone app"
     output=$("$SCRIPT" --fix --dry-run) || return 1
-    assert_eq "$(hint_args "$(line_after "$output" 'No matching directory found. Use:')")" \
-        "$(printf '%s\n' --fix --from "$base/gone app" --to PLACEHOLDER)" \
-        'The automatic --fix hint must name the broken path as one argument'
+    assert_hint "$(line_after "$output" 'No matching directory found. Use:')" \
+        'The automatic --fix hint must name the broken path as one argument' \
+        clamp --fix --from "$base/gone app" --to PLACEHOLDER
 }
 
 # Bug: automatic --fix passed the project name to find -name as a glob, so
@@ -3205,6 +3277,211 @@ test_paths_printed_verbatim() {
     mkdir -p "$TEST_DIR/here"
     output=$("$SCRIPT" --fix --from "$gone" --to "$TEST_DIR/here" --dry-run) || return 1
     assert_output_line "$output" "[INFO] Fixing: $gone → $TEST_DIR/here" 'Log lines must print the path verbatim'
+}
+
+# Bug: --list, --info, previews, hints and candidate lists printed paths with
+# plain echo, so under "bash -O xpg_echo" a "\n", "\t" or "\c" in a path was
+# expanded (or cut the line short).
+test_paths_verbatim_under_xpg_echo() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Windows file names cannot hold backslashes"
+        return 77
+    fi
+    local dir="$TEST_DIR/odd\\new\\table\\cend dir" dest="$TEST_DIR/to\\new\\cend dir"
+    local gone="$TEST_DIR/gone\\new\\cend" stale="$TEST_DIR/old\\cplace/odd\\new\\table\\cend dir"
+    local shell_opts output
+    mkdir -p "$dir"
+    add_session "$(encode_path "$dir")" "$dir" s.jsonl
+    index_project "$dir"
+    index_project "$gone"
+    index_project "$stale"
+    for shell_opts in '+O xpg_echo' '-O xpg_echo'; do
+        # shellcheck disable=SC2086 # the options are two words on purpose
+        output=$(bash $shell_opts "$SCRIPT" --info "$dir") || return 1
+        assert_output_line "$output" "Path: $dir" "--info must print the path verbatim ($shell_opts)" || return 1
+
+        # shellcheck disable=SC2086
+        output=$(bash $shell_opts "$SCRIPT" "$dir" "$dest" --dry-run) || return 1
+        assert_output_line "$output" "From: $dir" "The move preview must print the source verbatim ($shell_opts)" || return 1
+        assert_output_line "$output" "To:   $dest" "The move preview must print the destination verbatim ($shell_opts)" || return 1
+
+        # shellcheck disable=SC2086
+        if output=$(bash $shell_opts "$SCRIPT" "$dir" "$TEST_DIR/no\\tparent/x" 2>&1); then
+            echo "  Assertion failed: move into a missing parent should fail ($shell_opts)"
+            return 1
+        fi
+        assert_hint "$(text_after "$output" 'Create it first with: ')" \
+            "The mkdir hint must keep the path verbatim ($shell_opts)" \
+            mkdir -p "$TEST_DIR/no\\tparent" || return 1
+
+        # shellcheck disable=SC2086
+        output=$(bash $shell_opts "$SCRIPT" --fix --dry-run) || return 1
+        assert_hint "$(line_after "$output" 'No matching directory found. Use:')" \
+            "The candidate hint must keep the broken path verbatim ($shell_opts)" \
+            clamp --fix --from "$gone" --to PLACEHOLDER || return 1
+        assert_output_line "$output" "Possible match: $dir" "The candidate list must print the match verbatim ($shell_opts)" || return 1
+        assert_output_line "$output" "Would fix: $stale → $dir" "The fix preview must print both paths verbatim ($shell_opts)" || return 1
+    done
+
+    output=$(bash -O xpg_echo "$SCRIPT" "$dir" "$dest" -f) || return 1
+    assert_hint "$(line_after "$output" 'Resume your session with:')" \
+        'The resume hint must keep the path verbatim under xpg_echo' \
+        cd "$dest" ';;' claude --continue
+}
+
+# Bug: a relative --from that starts with "-" reached dirname and basename
+# as an option, resolved to the working directory, and --fix rewrote every
+# history entry under it, including unrelated siblings.
+test_fix_from_dash_leading_relative_missing() {
+    local old="$TEST_DIR/-proj space" dest="$TEST_DIR/dest" other="$TEST_DIR/another"
+    local history="$MOCK_CLAUDE_DIR/history.jsonl" before output expected
+    mkdir -p "$dest" "$other"
+    create_mock_history_folder "$(encode_path "$old")" "$old"
+    create_mock_history_folder "$(encode_path "$other")" "$other"
+    before=$(cat "$history")
+    cd "$TEST_DIR" || return 1
+
+    if ! output=$("$SCRIPT" --fix --from '-proj space' --to dest --dry-run 2>&1); then
+        echo '  Assertion failed: the dry run should succeed'
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+    assert_output_line "$output" "[INFO] Fixing: $old → $dest" \
+        'The dry run must resolve the relative source under the working directory' || return 1
+    assert_output_line "$output" 'History entries to update: 1' 'The dry run must plan exactly one entry' || return 1
+    if printf '%s\n' "$output" | grep -qE 'dirname|basename|option'; then
+        echo '  Assertion failed: path utilities must not see the name as an option'
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(cat "$history")" 'The dry run must not write' || return 1
+
+    "$SCRIPT" --fix --from '-proj space' --to dest -f >/dev/null 2>&1 || return 1
+    expected=$(printf '%s\n%s' \
+        "{\"project\":\"$dest\",\"session\":\"session1\"}" \
+        "{\"project\":\"$other\",\"session\":\"session1\"}")
+    assert_same_snapshot "$expected" "$(cat "$history")" 'Only the named entry may change' || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$old")" 'The old session folder should be gone' || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$dest")" 'The session folder should follow the project' || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/projects/$(encode_path "$other")/session1.jsonl" "\"cwd\":\"$other\"" \
+        'The unrelated sibling session must stay unchanged'
+}
+
+# Bug: a relative --to that starts with "-" reached cd as an option and
+# resolved to an empty path.
+test_fix_to_dash_leading_relative() {
+    local old="$TEST_DIR/old app" new="$TEST_DIR/-new app" output
+    create_mock_project "$old"
+    mv "$old" "$new"
+    cd "$TEST_DIR" || return 1
+    output=$("$SCRIPT" --fix --from "$old" --to '-new app' -f 2>&1) || {
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    }
+    assert_same_snapshot "{\"project\":\"$new\",\"session\":\"session1\"}" "$(cat "$MOCK_CLAUDE_DIR/history.jsonl")" \
+        'History must point to the resolved new path' || return 1
+    assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")" 'The session folder should follow the project' || return 1
+    assert_hint "$(line_after "$output" 'Resume your session with:')" \
+        'The resume hint must reach the new path' \
+        cd "$new" ';;' claude --continue
+}
+
+# Relative paths that start with "-" resolve like any other relative path,
+# an empty path is refused, and printed commands can create and enter them.
+test_dash_leading_relative_paths() {
+    local name quoted
+    mkdir -p "$TEST_DIR/-exists dir"
+    touch "$TEST_DIR/-file"
+    cd "$TEST_DIR" || return 1
+    assert_eq "$(get_absolute_path '-exists dir')" "$TEST_DIR/-exists dir" || return 1
+    assert_eq "$(get_absolute_path '-file')" "$TEST_DIR/-file" || return 1
+    assert_eq "$(get_absolute_path '-missing/child')" "$TEST_DIR/-missing/child" || return 1
+    assert_eq "$(get_absolute_path '-')" "$TEST_DIR/-" || return 1
+    assert_eq "$(get_absolute_path '-n')" "$TEST_DIR/-n" || return 1
+    assert_fails 'An empty path must not resolve' get_absolute_path '' || return 1
+    for name in '-proj space' '-' '-n' '-e x'; do
+        quoted=$(clamp_helper shell_quote_path "$name") || return 1
+        (cd "$TEST_DIR" && eval "mkdir -p $quoted") || {
+            echo "  Assertion failed: mkdir -p $quoted should succeed"
+            return 1
+        }
+        assert_dir_exists "$TEST_DIR/$name" || return 1
+        assert_eq "$(cd "$TEST_DIR" && eval "cd $quoted" && pwd)" "$TEST_DIR/$name" \
+            "cd $quoted must enter the directory" || return 1
+    done
+    assert_eq "$(clamp_helper shell_quote_path '/abs/-x')" '/abs/-x' 'Absolute paths are printed unchanged'
+}
+
+# Bug: encode_path used echo, which reads "-n", "-e" and "-E" as options, so
+# /n and /e encoded to an empty name.
+test_encode_path_option_like_names() {
+    local path
+    for path in /n /e /E /ne /neE; do
+        assert_eq "$(clamp_helper encode_path "$path")" "-${path#/}" "clamp must encode $path literally" || return 1
+        assert_eq "$(encode_path "$path")" "-${path#/}" "The test mirror must encode $path literally" || return 1
+    done
+    assert_fails 'An empty path must not encode' clamp_helper encode_path ''
+}
+
+# Bug: --prune encoded the indexed paths /n and /e to an empty name, took
+# their session folders for orphans and deleted them.
+test_prune_keeps_option_like_encoded_sessions() {
+    local n output projects="$MOCK_CLAUDE_DIR/projects"
+    for n in n e ne; do
+        create_mock_history_folder "-$n" "/$n"
+    done
+    mkdir -p "$projects/-orphan-folder"
+    echo '{"type":"session"}' > "$projects/-orphan-folder/s.jsonl"
+
+    output=$("$SCRIPT" --list) || return 1
+    for n in n e ne; do
+        if printf '%s\n' "$output" | grep -qF -- "(orphaned session: -$n)"; then
+            echo "  Assertion failed: --list must not call -$n orphaned"
+            return 1
+        fi
+    done
+
+    output=$("$SCRIPT" --prune --dry-run) || return 1
+    assert_output_has "$output" "$projects/-orphan-folder/" 'The real orphan should be listed' || return 1
+    for n in n e ne; do
+        if printf '%s\n' "$output" | grep -qF -- "$projects/-$n/"; then
+            echo "  Assertion failed: --prune --dry-run must not list indexed -$n"
+            printf '%s\n' "$output" | sed 's/^/    /'
+            return 1
+        fi
+    done
+
+    "$SCRIPT" --prune -f >/dev/null || return 1
+    for n in n e ne; do
+        assert_exists "$projects/-$n/session1.jsonl" "--prune -f must keep the indexed -$n session" || return 1
+    done
+    assert_not_exists "$projects/-orphan-folder" 'The real orphan should be pruned'
+}
+
+# The assertion helpers above have exact contracts: one expected line, text
+# after the first delimiter, and command lines that must run to the end.
+test_assertion_helper_contracts() {
+    if assert_output_line 'wrong' $'wrong\nright' 'multi-line' >/dev/null; then
+        echo '  Assertion failed: assert_output_line must reject a multi-line expectation'
+        return 1
+    fi
+    assert_output_line $'  first\n\033[0;32mright\033[0m' 'right' 'Colors and indentation are stripped' >/dev/null || return 1
+    assert_eq "$(text_after "Try: cd 'Try: me'" 'Try: ')" "cd 'Try: me'" \
+        'text_after must strip through the first delimiter only' || return 1
+    if hint_args 'pushd /x' >/dev/null; then
+        echo '  Assertion failed: hint_args must refuse an unstubbed command'
+        return 1
+    fi
+    if assert_hint "cd '/a b' && false" 'stopped' cd '/a b' ';;' claude --continue >/dev/null; then
+        echo '  Assertion failed: a command line that stops early must fail'
+        return 1
+    fi
+    if assert_hint "cd '/a b' '' && claude --continue" 'extra' cd '/a b' ';;' claude --continue >/dev/null; then
+        echo '  Assertion failed: an extra empty argument must fail'
+        return 1
+    fi
+    assert_hint "  cd '/a b <destination>' && claude --continue" 'Quoted placeholders stay literal' \
+        cd '/a b <destination>' ';;' claude --continue
 }
 
 test_encode_path_issue11_examples() {
@@ -3632,6 +3909,13 @@ main() {
         test_printed_commands_quote_paths
         test_fix_auto_escapes_glob_in_name
         test_paths_printed_verbatim
+        test_paths_verbatim_under_xpg_echo
+        test_fix_from_dash_leading_relative_missing
+        test_fix_to_dash_leading_relative
+        test_dash_leading_relative_paths
+        test_encode_path_option_like_names
+        test_prune_keeps_option_like_encoded_sessions
+        test_assertion_helper_contracts
         test_encode_path_issue11_examples
         test_spaces_list_verify_prune
         test_spaces_move_nested_worktree
