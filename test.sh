@@ -4102,6 +4102,164 @@ test_context_pack_unpack_local_hardlinks() {
     assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt" 2>/dev/null)" "b debug" || return 1
 }
 
+# QA v3 Case A: moving or fixing /work/proj to /work/dest maps the nested
+# project proj/api/service to dest/api/service, whose encoded name is that
+# of the unrelated live project dest/api-service. Its legacy entry must not
+# take the nested project's data, although it lies in the destination tree.
+setup_nested_destination_sibling() {
+    local w="$TEST_DIR/work"
+    NDS_SOURCE="$w/proj"
+    NDS_DEST="$w/dest"
+    NDS_NESTED="$w/proj/api/service"
+    NDS_SIBLING="$w/dest/api-service"
+    mkdir -p "$NDS_NESTED" "$w/proj/api-service"
+    index_project "$NDS_SOURCE"
+    index_project "$NDS_NESTED"
+    index_project "$NDS_SIBLING"
+    add_session "$(encode_path "$NDS_NESTED")" "$NDS_NESTED" "$CTX_A.jsonl"
+    NDS_NESTED_ENC=$(encode_path "$NDS_NESTED")
+    NDS_SIBLING_ENC=$(encode_path "$NDS_SIBLING")
+    add_legacy_extras "$NDS_NESTED_ENC" nested
+    add_legacy_extras "$NDS_SIBLING_ENC" sibling
+}
+
+test_extra_dirs_refuse_nested_destination_sibling_owner() {
+    local output
+    setup_nested_destination_sibling
+    assert_eq "$(encode_path "$NDS_DEST/api/service")" "$NDS_SIBLING_ENC" \
+        "Fixture: the mapped nested destination must share the sibling's encoded name" || return 1
+    assert_refused_before_writes "move must refuse to merge a nested entry into a live sibling's legacy entry" \
+        "$SCRIPT" "$NDS_SOURCE" "$NDS_DEST" -f || return 1
+    output=$("$SCRIPT" "$NDS_SOURCE" "$NDS_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$NDS_SIBLING" "The move refusal should name the live owner" || return 1
+
+    mv "$NDS_SOURCE" "$NDS_DEST"
+    assert_dir_exists "$NDS_SIBLING" "Fixture: the sibling must be a live directory for the fix" || return 1
+    assert_refused_before_writes "fix must refuse to merge a nested entry into a live sibling's legacy entry" \
+        "$SCRIPT" --fix --from "$NDS_SOURCE" --to "$NDS_DEST" -f || return 1
+    output=$("$SCRIPT" --fix --from "$NDS_SOURCE" --to "$NDS_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$NDS_SIBLING" "The fix refusal should name the live owner" || return 1
+    assert_legacy_extras "$NDS_NESTED_ENC" nested || return 1
+    assert_legacy_extras "$NDS_SIBLING_ENC" sibling || return 1
+}
+
+# QA v3 Case B: /work/proj and its child /work/proj/api are both indexed
+# with legacy entries but have no history folders, so the child is not part
+# of the plan and its entry stays. Moving or fixing proj to proj-api would
+# merge the root's entry into the child's (same encoded name).
+setup_unmigrated_child_at_new_root() {
+    UCR_SOURCE="$TEST_DIR/work/proj"
+    UCR_CHILD="$TEST_DIR/work/proj/api"
+    UCR_DEST="$TEST_DIR/work/proj-api"
+    mkdir -p "$UCR_CHILD"
+    index_project "$UCR_SOURCE"
+    index_project "$UCR_CHILD"
+    UCR_SOURCE_ENC=$(encode_path "$UCR_SOURCE")
+    UCR_CHILD_ENC=$(encode_path "$UCR_CHILD")
+    add_legacy_extras "$UCR_SOURCE_ENC" root
+    add_legacy_extras "$UCR_CHILD_ENC" child
+}
+
+test_extra_dirs_refuse_unmigrated_child_at_new_root() {
+    local output
+    setup_unmigrated_child_at_new_root
+    assert_eq "$(encode_path "$UCR_DEST")" "$UCR_CHILD_ENC" \
+        "Fixture: the new root must share the child's encoded name" || return 1
+    assert_refused_before_writes "move must refuse to merge the root entry into an unmigrated child's entry" \
+        "$SCRIPT" "$UCR_SOURCE" "$UCR_DEST" -f || return 1
+    output=$("$SCRIPT" "$UCR_SOURCE" "$UCR_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$UCR_CHILD" "The move refusal should name the child" || return 1
+
+    mv "$UCR_SOURCE" "$UCR_DEST"
+    assert_refused_before_writes "fix must refuse to merge the root entry into an unmigrated child's entry" \
+        "$SCRIPT" --fix --from "$UCR_SOURCE" --to "$UCR_DEST" -f || return 1
+    output=$("$SCRIPT" --fix --from "$UCR_SOURCE" --to "$UCR_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$UCR_CHILD" "The fix refusal should name the child" || return 1
+    assert_legacy_extras "$UCR_SOURCE_ENC" root || return 1
+    assert_legacy_extras "$UCR_CHILD_ENC" child || return 1
+}
+
+# Control: a nested project whose mapped destination already has its own
+# legacy entry (an earlier project at exactly that path) merges into it
+test_extra_dirs_nested_destination_own_entry_merges() {
+    local op w="$TEST_DIR/work" src nested dest target nested_enc target_enc
+    src="$w/proj"
+    nested="$w/proj/api/service"
+    dest="$w/dest"
+    target="$w/dest/api/service"
+    nested_enc=$(encode_path "$nested")
+    target_enc=$(encode_path "$target")
+    for op in move fix; do
+        rm -rf "$w" "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/projects"
+        mkdir -p "$MOCK_CLAUDE_DIR/projects"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        mkdir -p "$nested" "$MOCK_CLAUDE_DIR/debug/$nested_enc" "$MOCK_CLAUDE_DIR/debug/$target_enc"
+        index_project "$src"
+        index_project "$nested"
+        index_project "$target"
+        add_session "$nested_enc" "$nested" "$CTX_A.jsonl"
+        echo incoming > "$MOCK_CLAUDE_DIR/debug/$nested_enc/own"
+        echo earlier > "$MOCK_CLAUDE_DIR/debug/$target_enc/earlier"
+        if [[ "$op" == move ]]; then
+            "$SCRIPT" "$src" "$dest" -f || return 1
+        else
+            mv "$src" "$dest"
+            "$SCRIPT" --fix --from "$src" --to "$dest" -f || return 1
+        fi
+        assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$target_enc" | tr '\n' ' ')" "earlier own " \
+            "$op should merge the nested entry into its own mapped destination entry" || return 1
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$nested_enc" "$op should migrate the nested entry" || return 1
+    done
+}
+
+# QA v3: an unrelated regular member whose name ends in " sessions/<id>.jsonl"
+# must not make a hard link record sessions/<id>.jsonl count as a regular
+# transcript. Preview and restore must behave like the plain hard link case.
+test_context_unpack_hardlink_transcript_name_suffix() {
+    local variant stage old="$TEST_DIR/work/orig" new archive preview output w
+    for variant in "project/example sessions" "sessions/sub sessions"; do
+        rm -rf "$TEST_DIR/hardpack" "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/projects"
+        mkdir -p "$MOCK_CLAUDE_DIR/projects"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        stage="$TEST_DIR/hardpack"
+        new="$TEST_DIR/work/restored"
+        archive="$TEST_DIR/hard.claudepack"
+        rm -f "$archive"
+        stage_minimal_archive "$stage" "$old"
+        echo '{}' > "$stage/project/marker"
+        rm "$stage/sessions/$CTX_A.jsonl"
+        if ! ln "$stage/project/marker" "$stage/sessions/$CTX_A.jsonl" 2>/dev/null; then
+            log_skip "Hard links are unavailable, skipping"
+            return 0
+        fi
+        mkdir -p "$stage/$variant" "$stage/session-context/debug"
+        echo unrelated > "$stage/$variant/$CTX_A.jsonl"
+        echo archived > "$stage/session-context/debug/$CTX_A.txt"
+        write_archive "$stage" "$archive" "$old"
+        if ! (cd "$TEST_DIR" && tar -tvzf hard.claudepack) | grep -q "^h.* sessions/$CTX_A\.jsonl link to"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+        if ! (cd "$TEST_DIR" && tar -tzf hard.claudepack) | grep -qxF -- "$variant/$CTX_A.jsonl"; then
+            echo "  Assertion failed: fixture must hold the regular member $variant/$CTX_A.jsonl"
+            return 1
+        fi
+
+        preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+        w="unexpected archive entry: session-context/debug/$CTX_A.txt"
+        assert_output_lacks "$preview" "to restore" "[$variant] Preview must not count context of a hard-linked transcript" || return 1
+        assert_output_has "$preview" "$w" "[$variant] Preview should call the log unexpected" || return 1
+
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(grep -cF -- "$w" <<< "$output")" "2" \
+            "[$variant] Unpack should warn in its preview and its restore, like the plain case" || return 1
+        assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+            "[$variant] Unpack should restore what the preview announced" || return 1
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+            "[$variant] The log of a hard-linked transcript must not be restored" || return 1
+    done
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -4299,6 +4457,11 @@ main() {
         test_extra_dirs_destination_own_entry_merges
         test_context_unpack_hardlink_transcript
         test_context_pack_unpack_local_hardlinks
+        # QA v3 regressions (issue #5)
+        test_extra_dirs_refuse_nested_destination_sibling_owner
+        test_extra_dirs_refuse_unmigrated_child_at_new_root
+        test_extra_dirs_nested_destination_own_entry_merges
+        test_context_unpack_hardlink_transcript_name_suffix
     )
 
     # Run specific test or all tests
