@@ -383,7 +383,8 @@ What each operation does:
 Only a regular `<id>.jsonl` file counts as a session: a directory or a
 symlink with that name never claims context. In an archive, a hard link
 record named `sessions/<id>.jsonl` does not count either, in the `--unpack`
-preview and in the restore alike.
+preview and in the restore alike: only a regular member at exactly
+`sessions/<id>.jsonl` counts, whatever other member names end with.
 
 The encoded name is lossy, so `/a/proj/api` and `/a/proj-api` share the
 history folder and legacy names `-a-proj-api`. If another live project (an
@@ -398,8 +399,14 @@ filesystem they stay distinct. Separate the two projects by hand first. A
 same-encoding rename such as `my_app` -> `my-app` is not ambiguous.
 Move and `--fix` also refuse before any write to merge legacy entries into
 an existing destination entry that another live project owns (for example
-moving `/a/dest` to `/a/proj/api` while `/a/proj-api` exists); a destination
-entry left by the destination path itself is merged as before.
+moving `/a/dest` to `/a/proj/api` while `/a/proj-api` exists). This holds
+inside the moved and destination trees too: moving `/a/proj` (with the
+nested project `/a/proj/api/service`) to `/a/dest` refuses while
+`/a/dest/api-service` owns the entry, and moving `/a/proj` to `/a/proj-api`
+refuses while the indexed child `/a/proj/api` (without a history folder, so
+it is not migrated) owns it. A destination entry left by exactly the
+destination path (the new root, or a nested project's new path) is merged
+as before.
 - **`--prune`**: only removes orphaned folders in `~/.claude/projects/`; it
   never looks inside the context directories.
 

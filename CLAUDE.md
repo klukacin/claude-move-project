@@ -133,16 +133,25 @@ commits each fix before the next, so rollback covers only the fix in progress.
   (`-ef`, so APFS case aliases count without case folding). `--info`
   reports the ambiguous owner. `validate_extra_plan <old> <new>` also
   refuses a merge into an existing destination legacy entry whose encoded
-  name a live project outside both the old and new subtrees owns.
+  name another live project owns. Only the exact paths of that pair are
+  exempt (`extra_pair_paths`: `<old> -> <new>` for the root pair; for a
+  nested pair the evidence paths strictly under `<old>` that encode to the
+  nested history folder, each remapped under `<new>`), never whole
+  subtrees, so a sibling in the destination tree or an unmigrated child of
+  the source competes. A pair that cannot be established is refused.
+  Destinations staged away as planned sources are not merged or checked.
 - `--remove` (`plan_remove_context`) skips sessions referenced by another
   history folder (`session_id_shared`, every direct child including `..*`).
   `--pack` stores `session-context/` and `extra-dirs/`, and `validate_pack`
   already drops entries that contain a symlink; `--unpack`
   (`restore_archived_context`) refuses symlinked or non-directory top-level
   members, restores only known entries of archived sessions (preview and
-  restore both take regular transcripts from `tar -tv` via
-  `archive_session_ids`; the restore also intersects them with the
-  extracted regular files from `session_ids_in`), refuses symlinks, keeps
+  restore both take regular transcripts from `LC_ALL=C tar -tv` via
+  `archive_session_ids`, which parses each line field by field for GNU and
+  bsdtar date columns so the type binds to the exact member name, and drops
+  IDs with any non-regular record of that name; the restore also
+  intersects them with the extracted regular files from `session_ids_in`),
+  refuses symlinks, keeps
   existing entries and records created ones in `UNPACK_CREATED` and created
   context parents in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
 - Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
