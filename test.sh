@@ -3190,6 +3190,22 @@ test_fix_auto_escapes_glob_in_name() {
     assert_dir_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")"
 }
 
+# Bug: --list, --verify and log lines used echo -e, which turned "\n" and
+# "\t" inside a path into a newline and a tab.
+test_paths_printed_verbatim() {
+    local gone="$TEST_DIR/gone\\new\\table dir" output
+    index_project "$gone"
+    output=$("$SCRIPT" --list) || return 1
+    assert_output_line "$output" "● $gone (missing)" '--list must print the path verbatim' || return 1
+    output=$("$SCRIPT" --verify) || return 1
+    assert_output_line "$output" "✗ $gone" '--verify must print the path verbatim' || return 1
+    if [[ "$MSYS_HOST" == true ]]; then
+        return 0
+    fi
+    mkdir -p "$TEST_DIR/here"
+    output=$("$SCRIPT" --fix --from "$gone" --to "$TEST_DIR/here" --dry-run) || return 1
+    assert_output_line "$output" "[INFO] Fixing: $gone → $TEST_DIR/here" 'Log lines must print the path verbatim'
+}
 
 test_encode_path_issue11_examples() {
     local encoding
@@ -3615,6 +3631,7 @@ main() {
         # Issue #11: spaces, underscores and dots in paths
         test_printed_commands_quote_paths
         test_fix_auto_escapes_glob_in_name
+        test_paths_printed_verbatim
         test_encode_path_issue11_examples
         test_spaces_list_verify_prune
         test_spaces_move_nested_worktree

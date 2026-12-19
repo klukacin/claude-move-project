@@ -82,20 +82,23 @@ FIX_FROM=""
 FIX_TO=""
 PATH_ENCODING=posix
 
+# Messages and paths are printed with %s, never echo -e: a path such as
+# /w/new\table must not turn into a newline and a tab. Only the color
+# codes go through %b.
 log_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
+    printf '%b %s\n' "${BLUE}[INFO]${NC}" "$1"
 }
 
 log_success() {
-    echo -e "${GREEN}[OK]${NC} $1"
+    printf '%b %s\n' "${GREEN}[OK]${NC}" "$1"
 }
 
 log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+    printf '%b %s\n' "${YELLOW}[WARN]${NC}" "$1"
 }
 
 log_error() {
-    echo -e "${RED}[ERROR]${NC} $1" >&2
+    printf '%b %s\n' "${RED}[ERROR]${NC}" "$1" >&2
 }
 
 show_help() {
@@ -564,7 +567,7 @@ create_backup() {
 # Verbose logging (only when -v flag is set)
 log_verbose() {
     if [[ "$VERBOSE" == true ]]; then
-        echo -e "${BLUE}[VERBOSE]${NC} $1"
+        printf '%b %s\n' "${BLUE}[VERBOSE]${NC}" "$1"
     fi
 }
 
@@ -2411,7 +2414,7 @@ execute_list() {
                 size_info=" | sessions: $session_size"
             fi
 
-            echo -e "  $status_icon $proj_path$status_label"
+            printf '  %b %s%b\n' "$status_icon" "$proj_path" "$status_label"
             echo -e "    Sessions: $sessions$size_info"
         done <<< "$projects"
 
@@ -2454,7 +2457,7 @@ execute_verify() {
         echo -e "  ${RED}Found $broken_count broken history reference(s):${NC}"
         while IFS= read -r bp; do
             [[ -z "$bp" ]] && continue
-            echo -e "    ${RED}✗${NC} $bp"
+            printf '    %b %s\n' "${RED}✗${NC}" "$bp"
         done <<< "$broken_history"
         issues=$((issues + broken_count))
     else
@@ -2499,7 +2502,7 @@ execute_verify() {
             [[ -z "$os" ]] && continue
             local size
             size=$(get_folder_size "$PROJECTS_DIR/$os")
-            echo -e "    ${YELLOW}?${NC} $PROJECTS_DIR/$os ($size)"
+            printf '    %b %s (%s)\n' "${YELLOW}?${NC}" "$PROJECTS_DIR/$os" "$size"
         done <<< "$orphaned_sessions"
         issues=$((issues + orphaned_count))
     else
@@ -2522,7 +2525,7 @@ execute_verify() {
                     if [[ $missing_sessions -eq 0 ]]; then
                         echo -e "  ${YELLOW}Projects with history entries but no session folder:${NC}"
                     fi
-                    echo -e "    ${YELLOW}?${NC} $proj_path"
+                    printf '    %b %s\n' "${YELLOW}?${NC}" "$proj_path"
                     ((missing_sessions++)) || true
                 fi
             done <<< "$unique_hist"
@@ -2594,7 +2597,7 @@ execute_prune() {
         local size_kb
         size_kb=$(du -sk "$PROJECTS_DIR/$os" 2>/dev/null | cut -f1)
         total_size_kb=$((total_size_kb + size_kb))
-        echo -e "  ${YELLOW}●${NC} $PROJECTS_DIR/$os/ ($size)"
+        printf '  %b %s/ (%s)\n' "${YELLOW}●${NC}" "$PROJECTS_DIR/$os" "$size"
     done <<< "$orphaned"
     echo ""
 
@@ -2993,7 +2996,7 @@ execute_fix_auto() {
         [[ -z "$bp" ]] && continue
         local bp_name
         bp_name=$(basename "$bp")
-        echo -e "  ${RED}✗${NC} $bp"
+        printf '  %b %s\n' "${RED}✗${NC}" "$bp"
 
         # Try to find the project by name on disk using common locations
         local matches=""
