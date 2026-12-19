@@ -2311,10 +2311,27 @@ count_sessions() {
 
 # Check if a value exists in a newline-separated string
 # Usage: if _list_has "$seen_list" "$value"; then ...
+# Returns 0 on a match, 1 when there is none and grep's status (2) on an
+# error. The list goes in through a here-string, not a pipe: grep -q exits
+# at the first match, and a writer still filling a pipe would then get
+# SIGPIPE, which pipefail reports as a failure.
 _list_has() {
     local list="$1"
     local val="$2"
-    printf '%s\n' "$list" | grep -qFx -- "$val" 2>/dev/null
+    grep -qFx -- "$val" <<< "$list"
+}
+
+# Exact lookup of a session folder name in a known-encoding list. Returns 0
+# when the name is known and 1 when it is confirmed unknown. A failed lookup
+# exits, so it can never mark a folder orphaned (and let --prune delete it).
+_encoding_is_known() {
+    local rc=0
+    _list_has "$1" "$2" || rc=$?
+    if [[ $rc -gt 1 ]]; then
+        log_error "Failed to look up session folder $2 in the known project list (status $rc)"
+        exit 1
+    fi
+    return "$rc"
 }
 
 # Count history.jsonl lines whose project is exactly the path, or (with a
@@ -2372,7 +2389,7 @@ execute_list() {
             [[ -d "$session_dir" ]] || continue
             local encoded
             encoded=$(basename -- "$session_dir")
-            if ! _list_has "$known_encoded" "$encoded"; then
+            if ! _encoding_is_known "$known_encoded" "$encoded"; then
                 local label="(orphaned session: $encoded)"
                 projects="${projects}${projects:+$'\n'}${label}"
             fi
@@ -2534,7 +2551,7 @@ execute_verify() {
             # A session folder is orphaned if no project in history encodes to it
             # AND no project directory on disk encodes to it
             local has_match=false
-            if _list_has "$known_encoded" "$encoded"; then
+            if _encoding_is_known "$known_encoded" "$encoded"; then
                 has_match=true
             fi
             if [[ "$has_match" == false ]]; then
@@ -2617,7 +2634,7 @@ execute_prune() {
             [[ -d "$session_dir" ]] || continue
             local encoded
             encoded=$(basename -- "$session_dir")
-            if ! _list_has "$known_encoded" "$encoded"; then
+            if ! _encoding_is_known "$known_encoded" "$encoded"; then
                 orphaned="${orphaned}${orphaned:+$'\n'}${encoded}"
                 ((orphaned_count++)) || true
             fi
@@ -3012,7 +3029,7 @@ execute_fix_auto() {
             local encoded
             encoded=$(basename -- "$session_dir")
             # Only flag as orphaned if no history entry maps to this folder
-            if ! _list_has "$known_encoded" "$encoded" && ! _list_has "$seen" "(orphaned:$encoded)"; then
+            if ! _encoding_is_known "$known_encoded" "$encoded" && ! _list_has "$seen" "(orphaned:$encoded)"; then
                 seen="${seen}${seen:+$'\n'}(orphaned:$encoded)"
                 # We can't reliably decode the path, so just note it
                 broken_paths="${broken_paths}${broken_paths:+$'\n'}(orphaned session: $PROJECTS_DIR/$encoded)"
