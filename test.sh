@@ -3072,6 +3072,554 @@ test_move_rewrites_overlapping_memory_paths_once() {
 }
 
 # ============================================================================
+# ADDITIONAL CONTEXT DIRECTORIES (issue #5)
+# Modern Claude Code keys file-history/, todos/, tasks/, debug/ and
+# session-env/ entries by session ID. Older tools keep entries named after
+# the encoded project path under file-history/, todos/, shell-snapshots/ and
+# debug/. shell-snapshots/snapshot-*.sh files are global.
+# ============================================================================
+
+CTX_A="0a1b2c3d-1111-4222-8333-444455556666"
+CTX_B="0a1b2c3d-7777-4888-9999-aaaabbbbcccc"
+CTX_C="0a1b2c3d-dddd-4eee-8fff-000011112222"
+LEGACY_EXTRA_DIRS="file-history todos shell-snapshots debug"
+GLOBAL_SNAPSHOT="snapshot-zsh-1767225600000-abc123.sh"
+CTX_PROJ=""
+CTX_ENC=""
+
+# Create a legacy encoded-path entry in every legacy extra directory
+add_legacy_extras() {
+    local encoded="$1" tag="$2" extra
+    for extra in $LEGACY_EXTRA_DIRS; do
+        mkdir -p "$MOCK_CLAUDE_DIR/$extra/$encoded"
+        printf '%s %s\n' "$tag" "$extra" > "$MOCK_CLAUDE_DIR/$extra/$encoded/data.txt"
+    done
+}
+
+assert_legacy_extras() {
+    local encoded="$1" tag="$2" extra
+    for extra in $LEGACY_EXTRA_DIRS; do
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/$extra/$encoded/data.txt" 2>/dev/null)" "$tag $extra" \
+            "$extra/$encoded/data.txt should hold the '$tag' data" || return 1
+    done
+}
+
+assert_no_legacy_extras() {
+    local encoded="$1" extra
+    for extra in $LEGACY_EXTRA_DIRS; do
+        assert_not_exists "$MOCK_CLAUDE_DIR/$extra/$encoded" || return 1
+    done
+}
+
+# Create the session-linked context Claude Code writes for one session
+add_session_context() {
+    local id="$1" tag="$2" c="$MOCK_CLAUDE_DIR"
+    mkdir -p "$c/file-history/$id" "$c/todos" "$c/tasks/$id" "$c/debug" "$c/session-env/$id"
+    printf '%s backup\n' "$tag" > "$c/file-history/$id/0123abcd@v1"
+    printf '[{"content":"%s"}]\n' "$tag" > "$c/todos/$id.json"
+    printf '[]\n' > "$c/todos/$id-agent-$id.json"
+    printf '{"id":"1","subject":"%s"}\n' "$tag" > "$c/tasks/$id/1.json"
+    printf '%s debug\n' "$tag" > "$c/debug/$id.txt"
+    printf 'export TAG=%s\n' "$tag" > "$c/session-env/$id/hook-0.sh"
+}
+
+# Print the context entries of one session, relative to the Claude dir
+session_context_paths() {
+    local id="$1"
+    printf '%s\n' "file-history/$id" "todos/$id.json" "todos/$id-agent-$id.json" \
+        "tasks/$id" "debug/$id.txt" "session-env/$id"
+}
+
+assert_session_context() {
+    local id="$1" want="$2" rel
+    while IFS= read -r rel; do
+        if [[ "$want" == present ]]; then
+            assert_exists "$MOCK_CLAUDE_DIR/$rel" "Session context should exist: $rel" || return 1
+        elif [[ -e "$MOCK_CLAUDE_DIR/$rel" || -L "$MOCK_CLAUDE_DIR/$rel" ]]; then
+            echo "  Assertion failed: session context should be deleted: $rel"
+            return 1
+        fi
+    done < <(session_context_paths "$id")
+}
+
+add_global_snapshot() {
+    mkdir -p "$MOCK_CLAUDE_DIR/shell-snapshots"
+    printf '# global shell snapshot\n' > "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT"
+}
+
+# Paths, modes and checksums of the given sessions' context entries plus
+# the global shell snapshot
+snapshot_session_context() {
+    local id rel path
+    for id in "$@"; do
+        while IFS= read -r rel; do
+            path="$MOCK_CLAUDE_DIR/$rel"
+            if [[ -d "$path" ]]; then
+                printf '%s/ %s\n' "$rel" "$(path_mode "$path")"
+                snapshot_tree "$path"
+            elif [[ -e "$path" ]]; then
+                printf '%s %s %s\n' "$rel" "$(path_mode "$path")" "$(cksum < "$path")"
+            else
+                printf '%s missing\n' "$rel"
+            fi
+        done < <(session_context_paths "$id")
+    done
+    if [[ -f "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT" ]]; then
+        printf 'global %s\n' "$(cksum < "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT")"
+    else
+        echo "global missing"
+    fi
+}
+
+# Snapshot the whole mock Claude dir except history.jsonl backups
+snapshot_claude() {
+    snapshot_tree "$MOCK_CLAUDE_DIR" | grep -v '^\./history\.jsonl\.backup' || true
+}
+
+# /work/proj with sessions A and B, their session-linked context and a
+# global shell snapshot
+setup_context_project() {
+    CTX_PROJ="$TEST_DIR/work/proj"
+    mkdir -p "$CTX_PROJ"
+    CTX_ENC=$(encode_path "$CTX_PROJ")
+    add_session "$CTX_ENC" "$CTX_PROJ" "$CTX_A.jsonl"
+    add_session "$CTX_ENC" "$CTX_PROJ" "$CTX_B.jsonl"
+    index_project "$CTX_PROJ"
+    add_session_context "$CTX_A" a
+    add_session_context "$CTX_B" b
+    add_global_snapshot
+}
+
+# List a .claudepack archive (relative path: GNU tar on MSYS)
+list_archive() {
+    (cd "$(dirname "$1")" && tar -tzf "$(basename "$1")")
+}
+
+# Write a .claudepack archive from a staging directory
+write_archive() {
+    local stage="$1" archive="$2" original="$3"
+    cat > "$stage/manifest.json" <<EOF
+{
+  "version": "1.4.2",
+  "pack_date": "2026-01-01T00:00:00Z",
+  "original_path": "$(json_esc "$original")",
+  "encoded_path": "$(encode_path "$original")",
+  "project_name": "$(basename "$original")"
+}
+EOF
+    local members=(manifest.json project sessions history-entries.jsonl)
+    [[ -d "$stage/session-context" ]] && members+=(session-context)
+    [[ -d "$stage/extra-dirs" ]] && members+=(extra-dirs)
+    (cd "$stage" && tar -czf "../$(basename "$archive")" "${members[@]}")
+    mv "$(dirname "$stage")/$(basename "$archive")" "$archive"
+}
+
+# Stage the minimal parts of a pre-context archive for session A
+stage_minimal_archive() {
+    local stage="$1" original="$2"
+    mkdir -p "$stage/project" "$stage/sessions" "$(dirname "$original")"
+    echo "# packed" > "$stage/project/README.md"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$original")" > "$stage/sessions/$CTX_A.jsonl"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$original")" > "$stage/history-entries.jsonl"
+}
+
+test_extra_dirs_move() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc ctx_before
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    ctx_before=$(snapshot_session_context "$CTX_A" "$CTX_B")
+
+    "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_no_legacy_extras "$CTX_ENC" || return 1
+    assert_same_snapshot "$ctx_before" "$(snapshot_session_context "$CTX_A" "$CTX_B")" \
+        "Session-linked context and the global snapshot must stay in place" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" || return 1
+    assert_no_staging_left || return 1
+    if [[ -n "$(find "$MOCK_CLAUDE_DIR" -name '.clamp-*' -print)" ]]; then
+        echo "  Assertion failed: staging entries left behind"
+        return 1
+    fi
+}
+
+test_extra_dirs_move_dry_run() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc before output
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    before=$(snapshot_tree "$TEST_DIR")
+
+    output=$("$SCRIPT" "$CTX_PROJ" "$new" --dry-run 2>&1) || return 1
+
+    assert_output_has "$output" "todos/$CTX_ENC/" "Dry run should list the legacy todos entry" || return 1
+    assert_output_has "$output" "→ debug/$new_enc/" "Dry run should show the legacy destination" || return 1
+    assert_output_has "$output" "12 item(s) for 2 session(s)" "Dry run should count session-linked context" || return 1
+    assert_output_has "$output" "stay linked" "Dry run should say session-linked context stays linked" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" "Dry run must not change anything" || return 1
+}
+
+test_extra_dirs_move_rollback() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest"
+    add_legacy_extras "$CTX_ENC" old
+    mkdir -p "$MOCK_CLAUDE_DIR/file-history/$CTX_ENC/private/deep"
+    echo deep > "$MOCK_CLAUDE_DIR/file-history/$CTX_ENC/private/deep/f"
+    if [[ "$MSYS_HOST" != true ]]; then
+        chmod 700 "$MOCK_CLAUDE_DIR/file-history/$CTX_ENC/private" || return 1
+    fi
+
+    local before history_before failbin
+    before=$(snapshot_claude)
+    history_before=$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")
+    failbin=$(make_failing_sed)
+
+    if PATH="$failbin:$PATH" "$SCRIPT" "$CTX_PROJ" "$new" -f; then
+        echo "  Assertion failed: move should fail when sed -i fails"
+        return 1
+    fi
+
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Rollback should restore every context directory byte for byte" || return 1
+    assert_eq "$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")" "$history_before" "history.jsonl should be restored" || return 1
+    assert_dir_exists "$CTX_PROJ" "Project folder should be moved back" || return 1
+    assert_not_exists "$new" || return 1
+}
+
+test_extra_dirs_merge_and_rollback() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    local todos="$MOCK_CLAUDE_DIR/todos"
+    mkdir -p "$todos/$CTX_ENC/shared/empty" "$todos/$new_enc/shared/empty"
+    echo "old item" > "$todos/$CTX_ENC/shared/old.json"
+    echo "new item" > "$todos/$new_enc/shared/new.json"
+    echo "new data" > "$todos/$new_enc/data.txt"
+    if [[ "$MSYS_HOST" != true ]]; then
+        chmod 700 "$todos/$CTX_ENC/shared/empty" || return 1
+    fi
+
+    local before failbin output
+    before=$(snapshot_claude)
+    failbin=$(make_failing_sed)
+    if PATH="$failbin:$PATH" "$SCRIPT" "$CTX_PROJ" "$new" -f; then
+        echo "  Assertion failed: move should fail when sed -i fails"
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Rollback should undo the legacy merge (paths, bytes and modes)" || return 1
+    assert_dir_exists "$CTX_PROJ" || return 1
+
+    output=$("$SCRIPT" "$CTX_PROJ" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "→ todos/$new_enc/ (exists, contents will be merged)" \
+        "Preview should announce the merge" || return 1
+    assert_eq "$(cat "$todos/$new_enc/data.txt")" "new data" "The destination copy wins a collision" || return 1
+    assert_eq "$(cat "$todos/$CTX_ENC/data.txt")" "old todos" "The colliding source file stays in place" || return 1
+    assert_exists "$todos/$new_enc/shared/old.json" || return 1
+    assert_exists "$todos/$new_enc/shared/new.json" || return 1
+    assert_not_exists "$todos/$CTX_ENC/shared" "Emptied merged directories are removed on commit" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$new_enc/data.txt")" "old debug" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_ENC" || return 1
+}
+
+test_extra_dirs_fix_explicit_and_rollback() {
+    setup_context_project
+    local new="$TEST_DIR/work/moved" new_enc
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    mv "$CTX_PROJ" "$new"
+
+    local before failbin
+    before=$(snapshot_claude)
+    failbin=$(make_failing_sed)
+    if PATH="$failbin:$PATH" "$SCRIPT" --fix --from "$CTX_PROJ" --to "$new" -f; then
+        echo "  Assertion failed: fix should fail when sed -i fails"
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Fix rollback should restore every context directory byte for byte" || return 1
+
+    "$SCRIPT" --fix --from "$CTX_PROJ" --to "$new" -f || return 1
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_no_legacy_extras "$CTX_ENC" || return 1
+    assert_session_context "$CTX_A" present || return 1
+    assert_session_context "$CTX_B" present || return 1
+}
+
+test_extra_dirs_fix_only_extras() {
+    # A project with legacy entries but no history folder still needs a fix
+    local old="$TEST_DIR/work/old" new="$TEST_DIR/work/new"
+    mkdir -p "$new"
+    add_legacy_extras "$(encode_path "$old")" old
+
+    "$SCRIPT" --fix --from "$old" --to "$new" -f || return 1
+    assert_legacy_extras "$(encode_path "$new")" old || return 1
+    assert_no_legacy_extras "$(encode_path "$old")" || return 1
+}
+
+test_extra_dirs_fix_auto() {
+    local old="$TEST_DIR/gone/proj" new="$TEST_DIR/found/proj"
+    local old_enc new_enc before output
+    old_enc=$(encode_path "$old")
+    new_enc=$(encode_path "$new")
+    mkdir -p "$new"
+    create_mock_history_folder "$old_enc" "$old"
+    add_legacy_extras "$old_enc" old
+
+    before=$(snapshot_tree "$TEST_DIR")
+    output=$("$SCRIPT" --fix --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "shell-snapshots/$old_enc/" "Automatic dry run should list legacy entries" || return 1
+    assert_output_has "$output" "→ shell-snapshots/$new_enc/" "Automatic dry run should show their destination" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" "Automatic dry run must not change anything" || return 1
+
+    "$SCRIPT" --fix -f || return 1
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_no_legacy_extras "$old_enc" || return 1
+}
+
+test_extra_dirs_refuse_symlinks_and_collisions() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc outside="$TEST_DIR/outside"
+    local todos="$MOCK_CLAUDE_DIR/todos"
+    new_enc=$(encode_path "$new")
+    mkdir -p "$outside/target" "$todos"
+    echo keep > "$outside/target/data.txt"
+
+    make_test_symlink "$outside/target" "$todos/$CTX_ENC" || return $?
+    assert_refused_before_writes "move must refuse a symlinked legacy source" \
+        "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+    rm "$todos/$CTX_ENC"
+
+    mkdir -p "$todos/$CTX_ENC"
+    echo old > "$todos/$CTX_ENC/data.txt"
+    make_test_symlink "$outside/target" "$todos/$new_enc" || return $?
+    assert_refused_before_writes "move must refuse a symlinked legacy destination" \
+        "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+    rm "$todos/$new_enc"
+
+    echo file > "$todos/$new_enc"
+    assert_refused_before_writes "move must refuse a directory colliding with a file" \
+        "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+
+    mv "$CTX_PROJ" "$new.real"
+    rm "$todos/$new_enc"
+    rm -rf "${todos:?}/$CTX_ENC"
+    echo file > "$todos/$CTX_ENC"
+    mkdir -p "$todos/$(encode_path "$new.real")"
+    assert_refused_before_writes "fix must refuse a file colliding with a directory" \
+        "$SCRIPT" --fix --from "$CTX_PROJ" --to "$new.real" -f || return 1
+    assert_eq "$(cat "$outside/target/data.txt")" keep "The symlink target must be untouched" || return 1
+}
+
+test_extra_dirs_nested_project() {
+    local proj="$TEST_DIR/work/proj" new="$TEST_DIR/work/dest"
+    mkdir -p "$proj/sub"
+    add_session "$(encode_path "$proj")" "$proj" root.jsonl
+    add_session "$(encode_path "$proj/sub")" "$proj/sub" sub.jsonl
+    index_project "$proj"
+    index_project "$proj/sub"
+    add_legacy_extras "$(encode_path "$proj")" root
+    add_legacy_extras "$(encode_path "$proj/sub")" sub
+    # A lookalike sibling without history evidence stays where it is
+    add_legacy_extras "$(encode_path "$TEST_DIR/work/proj-other")" other
+
+    "$SCRIPT" "$proj" "$new" -f || return 1
+
+    assert_legacy_extras "$(encode_path "$new")" root || return 1
+    assert_legacy_extras "$(encode_path "$new/sub")" sub || return 1
+    assert_no_legacy_extras "$(encode_path "$proj")" || return 1
+    assert_no_legacy_extras "$(encode_path "$proj/sub")" || return 1
+    assert_legacy_extras "$(encode_path "$TEST_DIR/work/proj-other")" other || return 1
+}
+
+test_extra_dirs_root_overlaps_child() {
+    setup_root_overlaps_child
+    local proj="$TEST_DIR/proj" new="$TEST_DIR/proj-sub"
+    add_legacy_extras "$(encode_path "$proj")" root
+    add_legacy_extras "$(encode_path "$proj/sub")" sub
+
+    "$SCRIPT" "$proj" "$new" -f || return 1
+
+    assert_root_overlaps_child_migrated || return 1
+    assert_legacy_extras "$(encode_path "$new")" root || return 1
+    assert_legacy_extras "$(encode_path "$new/sub")" sub || return 1
+    assert_no_legacy_extras "$(encode_path "$proj")" || return 1
+    if [[ -n "$(find "$MOCK_CLAUDE_DIR" -name '.clamp-*' -print)" ]]; then
+        echo "  Assertion failed: staging entries left behind"
+        return 1
+    fi
+}
+
+test_context_remove() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    # Session B is also referenced by another project's folder: its context
+    # must survive. Context of an unrelated session stays too.
+    local other="$TEST_DIR/work/other" output
+    mkdir -p "$other"
+    add_session "$(encode_path "$other")" "$other" "$CTX_B.jsonl"
+    index_project "$other"
+    add_session_context "$CTX_C" c
+    add_legacy_extras "$(encode_path "$other")" other
+
+    output=$("$SCRIPT" --remove "$CTX_PROJ" --dry-run 2>&1) || return 1
+    assert_output_has "$output" "6 item(s) for 1 session(s)" "Preview should count deletable context" || return 1
+    assert_output_has "$output" "Kept: 1 session(s)" "Preview should report shared sessions" || return 1
+    assert_output_has "$output" "todos/$CTX_ENC/" "Preview should list legacy entries" || return 1
+    assert_session_context "$CTX_A" present || return 1
+
+    "$SCRIPT" --remove "$CTX_PROJ" -f || return 1
+
+    assert_not_exists "$CTX_PROJ" || return 1
+    assert_session_context "$CTX_A" absent || return 1
+    assert_session_context "$CTX_B" present || return 1
+    assert_session_context "$CTX_C" present || return 1
+    assert_no_legacy_extras "$CTX_ENC" || return 1
+    assert_legacy_extras "$(encode_path "$other")" other || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT" "Global shell snapshots must never be deleted" || return 1
+}
+
+test_context_rejects_unsafe_session_ids() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Windows filenames cannot contain * or brackets"
+        return 0
+    fi
+    setup_context_project
+    add_session "$CTX_ENC" "$CTX_PROJ" '*.jsonl'
+    add_session "$CTX_ENC" "$CTX_PROJ" 'a[b].jsonl'
+    add_session_context "$CTX_C" c
+    echo keep > "$MOCK_CLAUDE_DIR/todos/ab-agent-x.json"
+    echo keep > "$MOCK_CLAUDE_DIR/debug/ab.txt"
+
+    "$SCRIPT" --remove "$CTX_PROJ" -f || return 1
+
+    assert_session_context "$CTX_A" absent || return 1
+    assert_session_context "$CTX_C" present || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/todos/ab-agent-x.json" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/debug/ab.txt" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT" || return 1
+}
+
+test_context_pack_unpack() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    local new="$TEST_DIR/work/restored" new_enc archive="$TEST_DIR/ctx.claudepack"
+    local ctx_before listing before output
+    new_enc=$(encode_path "$new")
+    ctx_before=$(snapshot_session_context "$CTX_A" "$CTX_B")
+
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f || return 1
+
+    listing=$(list_archive "$archive")
+    assert_output_has "$listing" "session-context/file-history/$CTX_A/0123abcd@v1" "Archive should hold file-history" || return 1
+    assert_output_has "$listing" "session-context/todos/$CTX_B-agent-$CTX_B.json" "Archive should hold agent todos" || return 1
+    assert_output_has "$listing" "session-context/session-env/$CTX_B/hook-0.sh" "Archive should hold session-env" || return 1
+    assert_output_has "$listing" "extra-dirs/todos/$CTX_ENC/data.txt" "Archive should hold legacy entries" || return 1
+    if printf '%s\n' "$listing" | grep -qF -- "$GLOBAL_SNAPSHOT"; then
+        echo "  Assertion failed: global shell snapshots must not be packed"
+        return 1
+    fi
+    assert_output_has "$(cd "$TEST_DIR" && tar -xzOf ctx.claudepack manifest.json)" '"session_context"' \
+        "Manifest should summarize session context" || return 1
+
+    # A fresh machine: no context directories, one colliding debug log
+    rm -rf "$MOCK_CLAUDE_DIR/file-history" "$MOCK_CLAUDE_DIR/todos" "$MOCK_CLAUDE_DIR/tasks" \
+        "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/session-env"
+    mkdir -p "$MOCK_CLAUDE_DIR/debug"
+    echo local > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR")
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "11 item(s) to restore" "Unpack preview should count restorable context" || return 1
+    assert_output_has "$output" "1 already present" "Unpack preview should report collisions" || return 1
+    assert_output_has "$output" "todos/$new_enc/" "Unpack preview should list legacy destinations" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR")" "Unpack dry run must not change anything" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "already exists, kept" "Unpack should warn about the collision" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt")" local "An existing entry must not be clobbered" || return 1
+    printf 'a debug\n' > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+    assert_same_snapshot "$ctx_before" "$(snapshot_session_context "$CTX_A" "$CTX_B")" \
+        "Unpacked context should match the packed bytes and modes" || return 1
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" || return 1
+}
+
+test_context_unpack_old_archive() {
+    local stage="$TEST_DIR/oldpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" d
+    stage_minimal_archive "$stage" "$old"
+    write_archive "$stage" "$TEST_DIR/old.claudepack" "$old"
+
+    "$SCRIPT" --unpack "$TEST_DIR/old.claudepack" "$new" -f || return 1
+
+    assert_exists "$new/README.md" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")/$CTX_A.jsonl" || return 1
+    for d in file-history todos tasks debug session-env shell-snapshots; do
+        assert_not_exists "$MOCK_CLAUDE_DIR/$d" "An old archive must not create $d/" || return 1
+    done
+}
+
+test_context_unpack_refuses_unsafe_entries() {
+    local stage="$TEST_DIR/evilpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local sc="$TEST_DIR/evilpack/session-context"
+    stage_minimal_archive "$stage" "$old"
+    echo secret > "$TEST_DIR/secret"
+    mkdir -p "$sc/file-history/$CTX_A" "$sc/todos" "$sc/tasks/$CTX_A" "$sc/debug" "$sc/evil" "$TEST_DIR/elsewhere"
+    echo ok > "$sc/file-history/$CTX_A/ok@v1"
+    make_test_symlink "$TEST_DIR/secret" "$sc/todos/$CTX_A.json" || return $?
+    make_test_symlink "$TEST_DIR/secret" "$sc/tasks/$CTX_A/link" || return $?
+    echo x > "$sc/evil/$CTX_A"
+    echo x > "$sc/todos/$CTX_C.json"
+    echo x > "$sc/debug/$CTX_A.txt"
+    write_archive "$stage" "$TEST_DIR/evil.claudepack" "$old"
+    # A symlinked context directory is never written through
+    make_test_symlink "$TEST_DIR/elsewhere" "$MOCK_CLAUDE_DIR/debug" || return $?
+
+    "$SCRIPT" --unpack "$TEST_DIR/evil.claudepack" "$new" -f || return 1
+
+    assert_exists "$MOCK_CLAUDE_DIR/file-history/$CTX_A/ok@v1" "A safe entry should be restored" || return 1
+    if [[ -e "$MOCK_CLAUDE_DIR/todos/$CTX_A.json" || -L "$MOCK_CLAUDE_DIR/todos/$CTX_A.json" ]]; then
+        echo "  Assertion failed: a symlinked entry must not be restored"
+        return 1
+    fi
+    assert_not_exists "$MOCK_CLAUDE_DIR/tasks/$CTX_A" "An entry containing a symlink must not be restored" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/evil" "Unknown directories must not be restored" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/todos/$CTX_C.json" "Entries of sessions not in the archive must not be restored" || return 1
+    assert_not_exists "$TEST_DIR/elsewhere/$CTX_A.txt" "Nothing may be written through a symlinked directory" || return 1
+}
+
+test_context_info() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    local output needle
+    output=$("$SCRIPT" --info "$CTX_PROJ" 2>&1) || return 1
+    for needle in "Session-linked context (2 session(s)" "file-history: 2 item(s)" "todos: 4 item(s)" \
+        "tasks: 2 item(s)" "debug: 2 item(s)" "session-env: 2 item(s)" \
+        "Legacy per-project directories" "shell-snapshots/$CTX_ENC/"; do
+        assert_output_has "$output" "$needle" "Info should report: $needle" || return 1
+    done
+}
+
+test_prune_keeps_context_dirs() {
+    setup_context_project
+    local orphan="-orphaned-folder" before
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$orphan"
+    echo '{}' > "$MOCK_CLAUDE_DIR/projects/$orphan/$CTX_C.jsonl"
+    add_session_context "$CTX_C" c
+    add_legacy_extras "$orphan" orphan
+    before=$(for d in file-history todos tasks debug session-env shell-snapshots; do snapshot_tree "$MOCK_CLAUDE_DIR/$d"; done)
+
+    "$SCRIPT" --prune -f || return 1
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$orphan" || return 1
+    assert_same_snapshot "$before" \
+        "$(for d in file-history todos tasks debug session-env shell-snapshots; do snapshot_tree "$MOCK_CLAUDE_DIR/$d"; done)" \
+        "Prune must never touch context directories" || return 1
+}
+
+# ============================================================================
 # MAIN
 # ============================================================================
 
@@ -3231,6 +3779,24 @@ main() {
         test_fix_reports_partial_transcript_restore
         test_win_here_with_backslash_argument
         test_win_info_remove_and_prune
+        # additional context directories (issue #5)
+        test_extra_dirs_move
+        test_extra_dirs_move_dry_run
+        test_extra_dirs_move_rollback
+        test_extra_dirs_merge_and_rollback
+        test_extra_dirs_fix_explicit_and_rollback
+        test_extra_dirs_fix_only_extras
+        test_extra_dirs_fix_auto
+        test_extra_dirs_refuse_symlinks_and_collisions
+        test_extra_dirs_nested_project
+        test_extra_dirs_root_overlaps_child
+        test_context_remove
+        test_context_rejects_unsafe_session_ids
+        test_context_pack_unpack
+        test_context_unpack_old_archive
+        test_context_unpack_refuses_unsafe_entries
+        test_context_info
+        test_prune_keeps_context_dirs
     )
 
     # Run specific test or all tests
