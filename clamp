@@ -1427,6 +1427,7 @@ parse_args() {
                     exit 1
                 fi
                 FIX_TO="$ARG1"
+                fix_to_set=true
             fi
             if [[ "$fix_from_set" == true && -z "$FIX_FROM" ]] || [[ "$fix_to_set" == true && -z "$FIX_TO" ]]; then
                 log_error "Empty path argument for --fix"
@@ -2344,14 +2345,19 @@ count_sessions() {
 
 # Check if a value exists in a newline-separated string
 # Usage: if _list_has "$seen_list" "$value"; then ...
-# Returns 0 on a match, 1 when there is none and grep's status (2) on an
-# error. The list goes in through a here-string, not a pipe: grep -q exits
-# at the first match, and a writer still filling a pipe would then get
-# SIGPIPE, which pipefail reports as a failure.
+# Uses an in-shell exact newline-delimited comparison (no pipes, no forks,
+# no temp files from bash 3.2 here-strings) with case sensitivity forced.
 _list_has() {
     local list="$1"
     local val="$2"
-    grep -qFx -- "$val" <<< "$list"
+    if shopt -q nocasematch; then
+        shopt -u nocasematch
+        local rc=0
+        [[ $'\n'"$list"$'\n' == *$'\n'"$val"$'\n'* ]] || rc=1
+        shopt -s nocasematch
+        return "$rc"
+    fi
+    [[ $'\n'"$list"$'\n' == *$'\n'"$val"$'\n'* ]]
 }
 
 # Exact lookup of a session folder name in a known-encoding list. Returns 0

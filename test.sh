@@ -3844,6 +3844,37 @@ test_known_list_lookup_error_fails_closed() {
         assert_same_snapshot "$before" "$(tree_snapshot "$MOCK_CLAUDE_DIR")" \
             "$op must not change anything after a failed lookup" || return 1
     done
+
+    # In-shell _list_has must survive ulimit -f 1 on large lists, stay
+    # case-sensitive under nocasematch, and treat glob characters literally.
+    (
+        unset -f encode_path to_history_form from_history_form get_absolute_path is_absolute_path
+        # shellcheck source=clamp
+        source "$SCRIPT"
+        local big
+        big=$(awk 'BEGIN{for(i=0;i<1200;i++) printf "-z-proj-%04d\n", i}')
+        big=$'-a-My-App\n-n\n-a*b\n-d[a-z]\n-q?x\n'"$big"
+        (
+            trap '' XFSZ
+            ulimit -f 1
+            _list_has "$big" '-a-My-App' &&
+            _list_has "$big" '-n' &&
+            ! _list_has "$big" '-a-My' &&
+            _list_has "$big" '-a*b' &&
+            ! _list_has "$big" '-axb' &&
+            _list_has "$big" '-d[a-z]' &&
+            ! _list_has "$big" '-dx' &&
+            _list_has "$big" '-q?x' &&
+            ! _list_has "$big" '-qyx'
+        ) || exit 1
+        shopt -s nocasematch
+        _list_has "$big" '-n' || exit 1
+        if _list_has "$big" '-N'; then exit 1; fi
+        shopt -q nocasematch || exit 1
+    ) || {
+        echo "  Assertion failed: _list_has failed ulimit/nocasematch/glob checks"
+        return 1
+    }
 }
 
 # Bug: an empty --from/--to/--fix operand, or --from without --to, fell back
@@ -3887,7 +3918,31 @@ test_fix_rejects_empty_or_partial_operands() {
     output=$("$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output" | sed 's/^/    /'; return 1; }
     expected=$(printf '{"project":"%s","session":"session1"}\n' "$TEST_DIR/new/My App" "$TEST_DIR/new/other")
     assert_same_snapshot "$expected" "$(cat "$history")" \
-        'Automatic mode must still fix the remaining project'
+        'Automatic mode must still fix the remaining project' || return 1
+
+    # Positional newline destination in --encoding windows normalizes to empty
+    # and must be refused instead of entering automatic repair.
+    local win_before
+    (
+        unset -f encode_path to_history_form from_history_form get_absolute_path is_absolute_path
+        # shellcheck source=clamp
+        source "$SCRIPT"
+        PATH_ENCODING=windows
+        for name in 'My App' other; do
+            printf '{"project":"%s"}\n' "$(to_history_form "$TEST_DIR/old/$name")"
+        done
+    ) > "$history" || return 1
+    win_before=$(cat "$history") || return 1
+    for flag in --dry-run -f; do
+        if output=$("$SCRIPT" --encoding windows --fix $'\n' "$flag" 2>&1); then
+            echo "  Assertion failed: windows positional newline --fix $flag must fail"
+            printf '%s\n' "$output" | sed 's/^/    /'
+            return 1
+        fi
+        assert_not_contains_text "$output" 'Scanning for broken' "windows positional newline --fix $flag must not start automatic repair" || return 1
+        assert_same_snapshot "$win_before" "$(cat "$history")" \
+            "windows positional newline --fix $flag must leave history unchanged" || return 1
+    done
 }
 
 # Empty path arguments are refused before anything is read or written.
