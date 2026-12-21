@@ -138,7 +138,11 @@ commits each fix before the next, so rollback covers only the fix in progress.
   nested pair the evidence paths strictly under `<old>` that encode to the
   nested history folder, each remapped under `<new>`), never whole
   subtrees, so a sibling in the destination tree or an unmigrated child of
-  the source competes. A pair that cannot be established is refused.
+  the source competes. Current evidence (indexed in `history.jsonl` or an
+  existing directory) wins over leftover `cwd` values, which count only
+  when nothing current exists (manual `mv`), and the chosen paths must name
+  one project (equal or `-ef` at the source or the destination). A pair
+  that cannot be established or is ambiguous is refused.
   Destinations staged away as planned sources are not merged or checked.
 - `--remove` (`plan_remove_context`) skips sessions referenced by another
   history folder (`session_id_shared`, every direct child including `..*`).
@@ -146,10 +150,12 @@ commits each fix before the next, so rollback covers only the fix in progress.
   already drops entries that contain a symlink; `--unpack`
   (`restore_archived_context`) refuses symlinked or non-directory top-level
   members, restores only known entries of archived sessions (preview and
-  restore both take regular transcripts from `LC_ALL=C tar -tv` via
-  `archive_session_ids`, which parses each line field by field for GNU and
-  bsdtar date columns so the type binds to the exact member name, and drops
-  IDs with any non-regular record of that name; the restore also
+  restore both take regular transcripts from `archive_session_ids`, which
+  pairs each exact name of `LC_ALL=C tar -tz` line for line with the type
+  (first mode character) of `tar -tvz`, never parsing owner, date or link
+  columns, fails closed on a line-count or mode mismatch, and drops IDs
+  with any non-regular record of that name (after normalizing `./`, `//`,
+  `/./` and a trailing `/`); the restore also
   intersects them with the extracted regular files from `session_ids_in`),
   refuses symlinks, keeps
   existing entries and records created ones in `UNPACK_CREATED` and created

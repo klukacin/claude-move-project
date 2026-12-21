@@ -384,7 +384,10 @@ Only a regular `<id>.jsonl` file counts as a session: a directory or a
 symlink with that name never claims context. In an archive, a hard link
 record named `sessions/<id>.jsonl` does not count either, in the `--unpack`
 preview and in the restore alike: only a regular member at exactly
-`sessions/<id>.jsonl` counts, whatever other member names end with.
+`sessions/<id>.jsonl` counts, and any other record with that same name (a
+duplicate hard link, symlink or directory) drops the session. Members with
+longer names, such as `sessions/<id>.jsonl copy/`, never affect it, nor do
+owner names with spaces.
 
 The encoded name is lossy, so `/a/proj/api` and `/a/proj-api` share the
 history folder and legacy names `-a-proj-api`. If another live project (an
@@ -406,7 +409,10 @@ nested project `/a/proj/api/service`) to `/a/dest` refuses while
 refuses while the indexed child `/a/proj/api` (without a history folder, so
 it is not migrated) owns it. A destination entry left by exactly the
 destination path (the new root, or a nested project's new path) is merged
-as before.
+as before. A nested project's path is taken from current evidence (a
+`history.jsonl` entry or an existing directory); an obsolete session `cwd`
+counts only when nothing current is left (after a manual `mv`), and
+evidence that names two different projects is refused.
 - **`--prune`**: only removes orphaned folders in `~/.claude/projects/`; it
   never looks inside the context directories.
 
