@@ -31,6 +31,11 @@ if git rev-parse "v$NEW_VERSION" >/dev/null 2>&1; then
     exit 1
 fi
 
+if [[ ! -f CHANGELOG.md ]] || ! grep -qE "^## \[${NEW_VERSION//./\\.}\]" CHANGELOG.md; then
+    echo "Error: CHANGELOG.md must contain a '## [$NEW_VERSION]' section before releasing" >&2
+    exit 1
+fi
+
 CURRENT_VERSION=$(grep -m1 '^VERSION=' clamp | cut -d'"' -f2)
 echo "Bumping version: $CURRENT_VERSION -> $NEW_VERSION"
 
@@ -43,6 +48,9 @@ if [[ "$(grep -m1 '^VERSION=' clamp | cut -d'"' -f2)" != "$NEW_VERSION" ]]; then
     git checkout -- clamp
     exit 1
 fi
+
+echo "Checking script syntax..."
+bash -n clamp test.sh install.sh scripts/build-dist.sh scripts/release.sh
 
 echo "Running test suite..."
 ./test.sh

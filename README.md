@@ -5,6 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform: macOS | Linux | Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-blue.svg)](https://github.com/klukacin/claude-move-project#supported-platforms)
 [![CI](https://github.com/klukacin/claude-move-project/actions/workflows/ci.yml/badge.svg)](https://github.com/klukacin/claude-move-project/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/klukacin/claude-move-project)](https://github.com/klukacin/claude-move-project/releases/latest)
 
 A bash utility that moves Claude Code projects while preserving all session history and settings.
 
@@ -43,7 +44,7 @@ Options via environment variables:
 
 ```bash
 # Pin a specific version
-CLAMP_VERSION=1.4.1 curl -fsSL https://raw.githubusercontent.com/klukacin/claude-move-project/main/install.sh | bash
+CLAMP_VERSION=1.5.0 curl -fsSL https://raw.githubusercontent.com/klukacin/claude-move-project/main/install.sh | bash
 
 # Choose the install directory
 CLAMP_BIN_DIR=~/.local/bin curl -fsSL https://raw.githubusercontent.com/klukacin/claude-move-project/main/install.sh | bash
@@ -68,8 +69,8 @@ The package is not on the AUR yet. Download the `PKGBUILD` asset from the [lates
 Each release ships a `.deb` package:
 
 ```bash
-curl -fsSLO https://github.com/klukacin/claude-move-project/releases/latest/download/clamp_1.4.1_all.deb
-sudo apt install ./clamp_1.4.1_all.deb
+curl -fsSLO https://github.com/klukacin/claude-move-project/releases/latest/download/clamp_1.5.0_all.deb
+sudo apt install ./clamp_1.5.0_all.deb
 ```
 
 Replace the version with the one shown on the [releases page](https://github.com/klukacin/claude-move-project/releases/latest). There is no apt repository; update by installing the newer `.deb`.
@@ -551,7 +552,7 @@ scripts/release.sh 1.5.0
 git push origin main v1.5.0
 ```
 
-The version in the `clamp` script (`VERSION="..."`) is the single source of truth. `scripts/release.sh` updates it, runs `./test.sh`, commits `chore: release v1.5.0` and creates the annotated tag `v1.5.0`.
+The version in the `clamp` script (`VERSION="..."`) is the single source of truth. Add a matching `## [X.Y.Z]` section to `CHANGELOG.md` first; `scripts/release.sh` verifies that section and script syntax, updates `VERSION`, runs `./test.sh`, commits `chore: release v1.5.0` and creates the annotated tag `v1.5.0`.
 
 ### What the Release workflow does
 
@@ -560,7 +561,7 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`, which:
 1. Fails if the tag does not match `VERSION` inside the `clamp` script.
 2. Runs the test suite.
 3. Builds all artifacts with `scripts/build-dist.sh`.
-4. Creates a GitHub release with generated notes and these assets:
+4. Creates a GitHub release with notes extracted from the matching `CHANGELOG.md` section (falling back to generated notes) and these assets:
 
 | Asset | Purpose |
 |-------|---------|
@@ -603,7 +604,7 @@ https://github.com/klukacin/claude-move-project/releases/download/vX.Y.Z/clamp-X
 https://github.com/klukacin/claude-move-project/releases/latest/download/checksums.txt
 ```
 
-The tarball contains a `clamp-X.Y.Z/` directory with the `clamp` script, `LICENSE` and `README.md`. The `clamp.rb` and `PKGBUILD` assets already contain the correct version and SHA-256, so packaging for another distribution usually means adapting one of them.
+The tarball contains a `clamp-X.Y.Z/` directory with the `clamp` script, `LICENSE`, `README.md` and `CHANGELOG.md`. The `clamp.rb` and `PKGBUILD` assets already contain the correct version and SHA-256, so packaging for another distribution usually means adapting one of them.
 
 ## Supported Platforms
 
@@ -641,6 +642,10 @@ clamp --encoding windows /c/Users/YourName/projects/my-app /d/work/my-app
 - Always run with `--dry-run` first to preview changes
 - Consider backing up your `~/.claude/` directory before use
 - The authors are not responsible for any data loss
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
 ## Attribution
 

@@ -14,7 +14,7 @@ The encoded path format replaces every non-alphanumeric character with `-`: `/pa
 
 ## Releasing
 
-`VERSION="..."` inside the `clamp` script is the single source of truth. Run `scripts/release.sh X.Y.Z` to bump it, run tests, commit and tag. Pushing the `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which builds artifacts via `scripts/build-dist.sh` (templates in `packaging/`) and creates the GitHub release. See the Releasing section in README.md.
+`VERSION="..."` inside the `clamp` script is the single source of truth. Add a matching `## [X.Y.Z]` section to `CHANGELOG.md` first, then run `scripts/release.sh X.Y.Z` to verify the changelog and script syntax, bump `VERSION`, run tests, commit and tag. Pushing the `vX.Y.Z` tag triggers `.github/workflows/release.yml`, which builds artifacts via `scripts/build-dist.sh` (templates in `packaging/`) and creates the GitHub release with notes extracted from `CHANGELOG.md` (falling back to generated notes). See the Releasing section in README.md.
 
 ## Testing
 

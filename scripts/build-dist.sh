@@ -3,7 +3,7 @@
 # build-dist.sh - Build release artifacts for clamp into dist/
 #
 # Produces:
-#   dist/clamp-<version>.tar.gz   Source tarball (clamp, LICENSE, README.md)
+#   dist/clamp-<version>.tar.gz   Source tarball (clamp, LICENSE, README.md, CHANGELOG.md)
 #   dist/clamp                    Raw script, used by install.sh
 #   dist/clamp_<version>_all.deb  Debian package (requires dpkg-deb)
 #   dist/clamp.rb                 Homebrew formula pinned to this release
@@ -42,7 +42,7 @@ mkdir -p "$DIST_DIR"
 # Source tarball with a conventional top-level directory
 STAGE="$DIST_DIR/clamp-$VERSION"
 mkdir -p "$STAGE"
-cp "$ROOT_DIR/clamp" "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$STAGE/"
+cp "$ROOT_DIR/clamp" "$ROOT_DIR/LICENSE" "$ROOT_DIR/README.md" "$ROOT_DIR/CHANGELOG.md" "$STAGE/"
 chmod 755 "$STAGE/clamp"
 tar -czf "$DIST_DIR/clamp-$VERSION.tar.gz" -C "$DIST_DIR" "clamp-$VERSION"
 rm -rf "$STAGE"
@@ -72,6 +72,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     cp "$ROOT_DIR/clamp" "$PKGROOT/usr/bin/clamp"
     chmod 755 "$PKGROOT/usr/bin/clamp"
     cp "$ROOT_DIR/LICENSE" "$PKGROOT/usr/share/doc/clamp/copyright"
+    cp "$ROOT_DIR/CHANGELOG.md" "$PKGROOT/usr/share/doc/clamp/CHANGELOG.md"
     cat > "$PKGROOT/DEBIAN/control" <<EOF
 Package: clamp
 Version: $VERSION

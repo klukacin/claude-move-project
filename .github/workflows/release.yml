@@ -7,7 +7,8 @@
 #   2. Runs the test suite.
 #   3. Builds artifacts with scripts/build-dist.sh (tarball, raw script,
 #      .deb, Homebrew formula, PKGBUILD, checksums).
-#   4. Creates a GitHub release with all artifacts attached.
+#   4. Creates a GitHub release with notes from CHANGELOG.md (falling back
+#      to generated notes) and all artifacts attached.
 #   5. If the HOMEBREW_TAP_TOKEN secret is set, commits the rendered
 #      formula to <owner>/homebrew-tap at Formula/clamp.rb.
 #
@@ -31,6 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Verify tag matches script version
@@ -54,9 +56,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$tag_version" '
+              BEGIN { in_sec = 0; started = 0; blank = 0 }
+              index($0, "## [" ver "]") == 1 && (length($0) == length("## [" ver "]") || substr($0, length("## [" ver "]") + 1, 1) == " ") {
+                in_sec = 1
+                next
+              }
+              in_sec && (/^## \[/ || /^\[.*\]: /) { exit }
+              in_sec {
+                if ($0 == "") {
+                  if (started) blank++
+                } else {
+                  if (started) {
+                    while (blank > 0) { print ""; blank-- }
+                  }
+                  started = 1
+                  print
+                }
+              }
+            ' CHANGELOG.md > "$notes_file"
+          fi
+          notes_args=()
+          if [ -s "$notes_file" ]; then
+            prev_tag=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+            if [ -n "$prev_tag" ]; then
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' \
+                "$GITHUB_REPOSITORY" "$prev_tag" "$GITHUB_REF_NAME" >> "$notes_file"
+            fi
+            notes_args=(--notes-file "$notes_file")
+          else
+            notes_args=(--generate-notes)
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --title "clamp $GITHUB_REF_NAME" \
-            --generate-notes \
+            "${notes_args[@]}" \
             dist/clamp \
             dist/clamp-*.tar.gz \
             dist/clamp_*_all.deb \
