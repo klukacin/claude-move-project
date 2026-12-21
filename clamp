@@ -2775,35 +2775,41 @@ manifest_value() {
         sed -e "s/^\"$key\"[[:space:]]*:[[:space:]]*\"//" -e 's/"$//' | json_unescape_stream || true
 }
 
-# Show preview for unpack operation
 # Print the session IDs of the regular <id>.jsonl transcripts in the
-# archive's sessions/ member, sorted and unique. $1 is the plain listing
-# (tar -tz, "./" prefixes removed). Only a regular file is a transcript:
-# the type column of the verbose listing must be bound to the exact member
-# name, so every line is parsed field by field. Under LC_ALL=C GNU tar
-# prints "<mode> <owner>/<group> <size> YYYY-MM-DD HH:MM[:SS] <name>" and
-# bsdtar "<mode> <links> <owner> <group> <size> Mon DD HH:MM|YYYY <name>";
-# the name is everything after the single space that follows the time or
-# year, so an unrelated member such as "project/example sessions/<id>.jsonl"
-# never counts. An ID qualifies if a regular record "[./]sessions/<id>.jsonl"
-# exists and no other record (hard link, symlink, directory) has that
-# name. IDs hold no slash or space. The unpack preview and the restore both
-# use this policy, so they agree on what is restored.
+# archive's sessions/ member, sorted and unique. Only a regular file is a
+# transcript. The plain listing (tar -tz) gives the exact member names and
+# the verbose listing (tar -tvz), line for line, the type of each record:
+# the first character of its mode. No later column is parsed, so owner
+# names with spaces, date formats and link annotations do not matter. Both
+# listings must succeed with the same number of lines and every verbose
+# line must start with a mode, or no ID is printed. An ID qualifies if a
+# regular record named exactly "[./]sessions/<id>.jsonl" exists and no
+# other record (hard link, symlink, directory, ...) has that name once
+# "./", "//", "/./" and a trailing "/" are normalized; a member such as
+# "sessions/<id>.jsonl copy/" has another name. The unpack preview and the
+# restore both use this policy, so they agree on what is restored.
 archive_session_ids() {
-    local listing="$1" records regular special
-    records=$(LC_ALL=C archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null | LC_ALL=C sed -nE \
-        -e 's/^(.)[^ ]* +[^ ]+ +[0-9,]+ +[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(:[0-9]{2})? (.*)$/\1 \3/p' \
-        -e 't' \
-        -e 's/^(.)[^ ]* +[0-9]+ +[^ ]+ +[^ ]+ +[0-9,]+ +[A-Z][a-z][a-z] +[0-9]{1,2} +([0-9]{1,2}:[0-9]{2}|[0-9]{4}) (.*)$/\1 \3/p') || true
-    regular=$(LC_ALL=C sed -nE 's|^- (\./)?sessions/([^/ ]+)\.jsonl$|\2|p' <<< "$records" | LC_ALL=C sort -u)
-    special=$(LC_ALL=C sed -nE 's|^[^-] (\./)?sessions/([^/ ]+)\.jsonl([/ ].*)?$|\2|p' <<< "$records" | LC_ALL=C sort -u)
-    LC_ALL=C comm -12 \
-        <(sed -n 's|^sessions/\([^/]*\)\.jsonl$|\1|p' <<< "$listing" | LC_ALL=C sort -u) \
-        <(LC_ALL=C comm -23 <(printf '%s\n' "$regular") <(printf '%s\n' "$special")) | while IFS= read -r id; do
-            if [[ -n "$id" ]] && valid_context_name "$id"; then printf '%s\n' "$id"; fi
-        done
+    local names types pairs regular special cr=$'\r'
+    local mode_re='^[a-zA-Z?-][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]'
+    names=$(LC_ALL=C archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null) || return 0
+    types=$(LC_ALL=C archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null) || return 0
+    [[ -n "$names" ]] || return 0
+    [[ "$(wc -l <<< "$names")" -eq "$(wc -l <<< "$types")" ]] || return 0
+    if LC_ALL=C grep -vqE "$mode_re" <<< "$types"; then
+        return 0
+    fi
+    # "<type> <name>" per record, CR line ends (Windows) stripped
+    pairs=$(LC_ALL=C paste -d ' ' <(LC_ALL=C cut -c1 <<< "$types") <(LC_ALL=C sed "s/$cr\$//" <<< "$names"))
+    regular=$(LC_ALL=C sed -nE 's|^- (\./)*sessions/([^/]+)\.jsonl$|\2|p' <<< "$pairs" | LC_ALL=C sort -u)
+    special=$(LC_ALL=C sed -nE -e '/^- /d' -e 's|^. ||' -e 's|//+|/|g' \
+        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's|^(\./)+||' -e 's|/\.$||' -e 's|/$||' \
+        -e 's|^sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
+    LC_ALL=C comm -23 <(printf '%s\n' "$regular") <(printf '%s\n' "$special") | while IFS= read -r id; do
+        if [[ -n "$id" ]] && valid_context_name "$id"; then printf '%s\n' "$id"; fi
+    done
 }
 
+# Show preview for unpack operation
 show_preview_unpack() {
     echo ""
     echo "Claude Code Project Unpack"
@@ -2871,7 +2877,7 @@ show_preview_unpack() {
     fi
     if [[ ${#members[@]} -gt 0 ]]; then
         archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}" 2>/dev/null || true
-        ids=$(archive_session_ids "$listing")
+        ids=$(archive_session_ids)
         restore_archived_context "$TEMP_DIR" false "$ids"
         if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
             echo "Session-Linked Context:"
@@ -3269,10 +3275,9 @@ execute_unpack() {
         # Same membership as the preview: regular transcript members of the
         # archive (no hard link records) that were extracted as regular
         # files (session_ids_in)
-        local archive_ids listing
-        listing=$(archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null | sed 's|^\./||') || true
+        local archive_ids
         archive_ids=$(LC_ALL=C comm -12 \
-            <(archive_session_ids "$listing" | LC_ALL=C sort -u) \
+            <(archive_session_ids | LC_ALL=C sort -u) \
             <(session_ids_in "$TEMP_DIR/sessions" | LC_ALL=C sort -u))
         restore_archived_context "$TEMP_DIR" true "$archive_ids"
         log_success "Restored $CONTEXT_RESTORE_NEW session-linked context item(s) and ${#LEGACY_RESTORE[@]} legacy context entr(ies)"
