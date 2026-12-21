@@ -1370,13 +1370,15 @@ snapshot_tree() {
     local root="$1"
     (
         cd "$root" || exit 1
-        find . -print | LC_ALL=C sort | while IFS= read -r p; do
-            if [[ -f "$p" ]]; then
-                printf '%s %s %s\n' "$p" "$(path_mode "$p")" "$(cksum < "$p")"
+        find . -print0 | while IFS= read -r -d '' p; do
+            if [[ -L "$p" ]]; then
+                printf '%q %s -> %q\n' "$p" "$(path_mode "$p")" "$(readlink "$p")"
+            elif [[ -f "$p" ]]; then
+                printf '%q %s %s\n' "$p" "$(path_mode "$p")" "$(cksum < "$p")"
             else
-                printf '%s/ %s\n' "$p" "$(path_mode "$p")"
+                printf '%q/ %s\n' "$p" "$(path_mode "$p")"
             fi
-        done
+        done | LC_ALL=C sort
     )
 }
 
@@ -3074,7 +3076,14 @@ test_fix_reports_partial_transcript_restore() {
     real_cp=$(command -v cp)
     cat > "$failbin/cp" <<WRAPPER
 #!/bin/sh
-case "\${2:-}" in
+src=""
+for arg in "\$@"; do
+    case "\$arg" in
+        -p|--) continue ;;
+        *) src="\$arg"; break ;;
+    esac
+done
+case "\$src" in
     */originals/*/blocked.jsonl) exit 1 ;;
 esac
 exec "$real_cp" "\$@"
@@ -3863,6 +3872,575 @@ assert_not_contains_text() {
     fi
 }
 
+# ============================================================================
+# ADDITIONAL CONTEXT DIRECTORIES (issue #5)
+# Modern Claude Code keys file-history/, todos/, tasks/, debug/ and
+# session-env/ entries by session ID. Older tools keep entries named after
+# the encoded project path under file-history/, todos/, shell-snapshots/ and
+# debug/. shell-snapshots/snapshot-*.sh files are global.
+# ============================================================================
+
+CTX_A="0a1b2c3d-1111-4222-8333-444455556666"
+CTX_B="0a1b2c3d-7777-4888-9999-aaaabbbbcccc"
+CTX_C="0a1b2c3d-dddd-4eee-8fff-000011112222"
+LEGACY_EXTRA_DIRS="file-history todos shell-snapshots debug"
+GLOBAL_SNAPSHOT="snapshot-zsh-1767225600000-abc123.sh"
+CTX_PROJ=""
+CTX_ENC=""
+
+# Create a legacy encoded-path entry in every legacy extra directory
+add_legacy_extras() {
+    local encoded="$1" tag="$2" extra
+    for extra in $LEGACY_EXTRA_DIRS; do
+        mkdir -p "$MOCK_CLAUDE_DIR/$extra/$encoded"
+        printf '%s %s\n' "$tag" "$extra" > "$MOCK_CLAUDE_DIR/$extra/$encoded/data.txt"
+    done
+}
+
+assert_legacy_extras() {
+    local encoded="$1" tag="$2" extra
+    for extra in $LEGACY_EXTRA_DIRS; do
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/$extra/$encoded/data.txt" 2>/dev/null)" "$tag $extra" \
+            "$extra/$encoded/data.txt should hold the '$tag' data" || return 1
+    done
+}
+
+assert_no_legacy_extras() {
+    local encoded="$1" extra
+    for extra in $LEGACY_EXTRA_DIRS; do
+        assert_not_exists "$MOCK_CLAUDE_DIR/$extra/$encoded" || return 1
+    done
+}
+
+# Create the session-linked context Claude Code writes for one session
+add_session_context() {
+    local id="$1" tag="$2" c="$MOCK_CLAUDE_DIR"
+    mkdir -p "$c/file-history/$id" "$c/todos" "$c/tasks/$id" "$c/debug" "$c/session-env/$id"
+    printf '%s backup\n' "$tag" > "$c/file-history/$id/0123abcd@v1"
+    printf '[{"content":"%s"}]\n' "$tag" > "$c/todos/$id.json"
+    printf '[]\n' > "$c/todos/$id-agent-$id.json"
+    printf '{"id":"1","subject":"%s"}\n' "$tag" > "$c/tasks/$id/1.json"
+    printf '%s debug\n' "$tag" > "$c/debug/$id.txt"
+    printf 'export TAG=%s\n' "$tag" > "$c/session-env/$id/hook-0.sh"
+}
+
+# Print the context entries of one session, relative to the Claude dir
+session_context_paths() {
+    local id="$1"
+    printf '%s\n' "file-history/$id" "todos/$id.json" "todos/$id-agent-$id.json" \
+        "tasks/$id" "debug/$id.txt" "session-env/$id"
+}
+
+assert_session_context() {
+    local id="$1" want="$2" rel
+    while IFS= read -r rel; do
+        if [[ "$want" == present ]]; then
+            assert_exists "$MOCK_CLAUDE_DIR/$rel" "Session context should exist: $rel" || return 1
+        elif [[ -e "$MOCK_CLAUDE_DIR/$rel" || -L "$MOCK_CLAUDE_DIR/$rel" ]]; then
+            echo "  Assertion failed: session context should be deleted: $rel"
+            return 1
+        fi
+    done < <(session_context_paths "$id")
+}
+
+add_global_snapshot() {
+    mkdir -p "$MOCK_CLAUDE_DIR/shell-snapshots"
+    printf '# global shell snapshot\n' > "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT"
+}
+
+# Paths, modes and checksums of the given sessions' context entries plus
+# the global shell snapshot
+snapshot_session_context() {
+    local id rel path
+    for id in "$@"; do
+        while IFS= read -r rel; do
+            path="$MOCK_CLAUDE_DIR/$rel"
+            if [[ -d "$path" ]]; then
+                printf '%s/ %s\n' "$rel" "$(path_mode "$path")"
+                snapshot_tree "$path"
+            elif [[ -e "$path" ]]; then
+                printf '%s %s %s\n' "$rel" "$(path_mode "$path")" "$(cksum < "$path")"
+            else
+                printf '%s missing\n' "$rel"
+            fi
+        done < <(session_context_paths "$id")
+    done
+    if [[ -f "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT" ]]; then
+        printf 'global %s\n' "$(cksum < "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT")"
+    else
+        echo "global missing"
+    fi
+}
+
+# Snapshot the whole mock Claude dir except history.jsonl backups
+snapshot_claude() {
+    snapshot_tree "$MOCK_CLAUDE_DIR" | grep -v '^\./history\.jsonl\.backup' || true
+}
+
+# /work/proj with sessions A and B, their session-linked context and a
+# global shell snapshot
+setup_context_project() {
+    CTX_PROJ="$TEST_DIR/work/proj"
+    mkdir -p "$CTX_PROJ"
+    CTX_ENC=$(encode_path "$CTX_PROJ")
+    add_session "$CTX_ENC" "$CTX_PROJ" "$CTX_A.jsonl"
+    add_session "$CTX_ENC" "$CTX_PROJ" "$CTX_B.jsonl"
+    index_project "$CTX_PROJ"
+    add_session_context "$CTX_A" a
+    add_session_context "$CTX_B" b
+    add_global_snapshot
+}
+
+# List a .claudepack archive (relative path: GNU tar on MSYS)
+list_archive() {
+    (cd "$(dirname "$1")" && tar -tzf "$(basename "$1")")
+}
+
+# Write the manifest.json of a staged archive
+write_manifest() {
+    local stage="$1" original="$2"
+    cat > "$stage/manifest.json" <<EOF
+{
+  "version": "1.4.2",
+  "pack_date": "2026-01-01T00:00:00Z",
+  "original_path": "$(json_esc "$original")",
+  "encoded_path": "$(encode_path "$original")",
+  "project_name": "$(basename "$original")"
+}
+EOF
+}
+
+# Write a .claudepack archive from a staging directory
+write_archive() {
+    local stage="$1" archive="$2" original="$3" built
+    write_manifest "$stage" "$original"
+    local members=(manifest.json project sessions history-entries.jsonl)
+    [[ -d "$stage/session-context" ]] && members+=(session-context)
+    [[ -d "$stage/extra-dirs" ]] && members+=(extra-dirs)
+    (cd "$stage" && tar -czf "../$(basename "$archive")" "${members[@]}") || return 1
+    built="$(dirname "$stage")/$(basename "$archive")"
+    if [[ ! "$built" -ef "$archive" ]]; then
+        mv "$built" "$archive" || return 1
+    fi
+}
+
+# Stage the minimal parts of a pre-context archive for session A
+stage_minimal_archive() {
+    local stage="$1" original="$2"
+    mkdir -p "$stage/project" "$stage/sessions" "$(dirname "$original")"
+    echo "# packed" > "$stage/project/README.md"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$original")" > "$stage/sessions/$CTX_A.jsonl"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$original")" > "$stage/history-entries.jsonl"
+}
+
+test_extra_dirs_move() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc ctx_before
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    ctx_before=$(snapshot_session_context "$CTX_A" "$CTX_B")
+
+    "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_no_legacy_extras "$CTX_ENC" || return 1
+    assert_same_snapshot "$ctx_before" "$(snapshot_session_context "$CTX_A" "$CTX_B")" \
+        "Session-linked context and the global snapshot must stay in place" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" || return 1
+    assert_no_staging_left || return 1
+    if [[ -n "$(find "$MOCK_CLAUDE_DIR" -name '.clamp-*' -print)" ]]; then
+        echo "  Assertion failed: staging entries left behind"
+        return 1
+    fi
+}
+
+test_extra_dirs_move_dry_run() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc before output
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    before=$(snapshot_tree "$TEST_DIR")
+
+    output=$("$SCRIPT" "$CTX_PROJ" "$new" --dry-run 2>&1) || return 1
+
+    assert_output_has "$output" "todos/$CTX_ENC/" "Dry run should list the legacy todos entry" || return 1
+    assert_output_has "$output" "→ debug/$new_enc/" "Dry run should show the legacy destination" || return 1
+    assert_output_has "$output" "12 item(s) for 2 session(s)" "Dry run should count session-linked context" || return 1
+    assert_output_has "$output" "stay linked" "Dry run should say session-linked context stays linked" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" "Dry run must not change anything" || return 1
+}
+
+test_extra_dirs_move_rollback() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest"
+    add_legacy_extras "$CTX_ENC" old
+    mkdir -p "$MOCK_CLAUDE_DIR/file-history/$CTX_ENC/private/deep"
+    echo deep > "$MOCK_CLAUDE_DIR/file-history/$CTX_ENC/private/deep/f"
+    if [[ "$MSYS_HOST" != true ]]; then
+        chmod 700 "$MOCK_CLAUDE_DIR/file-history/$CTX_ENC/private" || return 1
+    fi
+
+    local before history_before failbin
+    before=$(snapshot_claude)
+    history_before=$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")
+    failbin=$(make_failing_sed)
+
+    if PATH="$failbin:$PATH" "$SCRIPT" "$CTX_PROJ" "$new" -f; then
+        echo "  Assertion failed: move should fail when sed -i fails"
+        return 1
+    fi
+
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Rollback should restore every context directory byte for byte" || return 1
+    assert_eq "$(cksum < "$MOCK_CLAUDE_DIR/history.jsonl")" "$history_before" "history.jsonl should be restored" || return 1
+    assert_dir_exists "$CTX_PROJ" "Project folder should be moved back" || return 1
+    assert_not_exists "$new" || return 1
+}
+
+test_extra_dirs_merge_and_rollback() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    local todos="$MOCK_CLAUDE_DIR/todos"
+    mkdir -p "$todos/$CTX_ENC/shared/empty" "$todos/$new_enc/shared/empty"
+    echo "old item" > "$todos/$CTX_ENC/shared/old.json"
+    echo "new item" > "$todos/$new_enc/shared/new.json"
+    echo "new data" > "$todos/$new_enc/data.txt"
+    if [[ "$MSYS_HOST" != true ]]; then
+        chmod 700 "$todos/$CTX_ENC/shared/empty" || return 1
+    fi
+
+    local before failbin output
+    before=$(snapshot_claude)
+    failbin=$(make_failing_sed)
+    if PATH="$failbin:$PATH" "$SCRIPT" "$CTX_PROJ" "$new" -f; then
+        echo "  Assertion failed: move should fail when sed -i fails"
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Rollback should undo the legacy merge (paths, bytes and modes)" || return 1
+    assert_dir_exists "$CTX_PROJ" || return 1
+
+    output=$("$SCRIPT" "$CTX_PROJ" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "→ todos/$new_enc/ (exists, contents will be merged)" \
+        "Preview should announce the merge" || return 1
+    assert_eq "$(cat "$todos/$new_enc/data.txt")" "new data" "The destination copy wins a collision" || return 1
+    assert_eq "$(cat "$todos/$CTX_ENC/data.txt")" "old todos" "The colliding source file stays in place" || return 1
+    assert_exists "$todos/$new_enc/shared/old.json" || return 1
+    assert_exists "$todos/$new_enc/shared/new.json" || return 1
+    assert_not_exists "$todos/$CTX_ENC/shared" "Emptied merged directories are removed on commit" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$new_enc/data.txt")" "old debug" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_ENC" || return 1
+}
+
+test_extra_dirs_fix_explicit_and_rollback() {
+    setup_context_project
+    local new="$TEST_DIR/work/moved" new_enc
+    new_enc=$(encode_path "$new")
+    add_legacy_extras "$CTX_ENC" old
+    mv "$CTX_PROJ" "$new"
+
+    local before failbin
+    before=$(snapshot_claude)
+    failbin=$(make_failing_sed)
+    if PATH="$failbin:$PATH" "$SCRIPT" --fix --from "$CTX_PROJ" --to "$new" -f; then
+        echo "  Assertion failed: fix should fail when sed -i fails"
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Fix rollback should restore every context directory byte for byte" || return 1
+
+    "$SCRIPT" --fix --from "$CTX_PROJ" --to "$new" -f || return 1
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_no_legacy_extras "$CTX_ENC" || return 1
+    assert_session_context "$CTX_A" present || return 1
+    assert_session_context "$CTX_B" present || return 1
+}
+
+test_extra_dirs_fix_only_extras() {
+    # A project with legacy entries but no history folder still needs a fix
+    local old="$TEST_DIR/work/old" new="$TEST_DIR/work/new"
+    mkdir -p "$new"
+    add_legacy_extras "$(encode_path "$old")" old
+
+    "$SCRIPT" --fix --from "$old" --to "$new" -f || return 1
+    assert_legacy_extras "$(encode_path "$new")" old || return 1
+    assert_no_legacy_extras "$(encode_path "$old")" || return 1
+}
+
+test_extra_dirs_fix_auto() {
+    local old="$TEST_DIR/gone/proj" new="$TEST_DIR/found/proj"
+    local old_enc new_enc before output
+    old_enc=$(encode_path "$old")
+    new_enc=$(encode_path "$new")
+    mkdir -p "$new"
+    create_mock_history_folder "$old_enc" "$old"
+    add_legacy_extras "$old_enc" old
+
+    before=$(snapshot_tree "$TEST_DIR")
+    output=$("$SCRIPT" --fix --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "shell-snapshots/$old_enc/" "Automatic dry run should list legacy entries" || return 1
+    assert_output_has "$output" "→ shell-snapshots/$new_enc/" "Automatic dry run should show their destination" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" "Automatic dry run must not change anything" || return 1
+
+    "$SCRIPT" --fix -f || return 1
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_no_legacy_extras "$old_enc" || return 1
+}
+
+test_extra_dirs_refuse_symlinks_and_collisions() {
+    setup_context_project
+    local new="$TEST_DIR/work/dest" new_enc outside="$TEST_DIR/outside"
+    local todos="$MOCK_CLAUDE_DIR/todos"
+    new_enc=$(encode_path "$new")
+    mkdir -p "$outside/target" "$todos"
+    echo keep > "$outside/target/data.txt"
+
+    make_test_symlink "$outside/target" "$todos/$CTX_ENC" || return $?
+    assert_refused_before_writes "move must refuse a symlinked legacy source" \
+        "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+    rm "$todos/$CTX_ENC"
+
+    mkdir -p "$todos/$CTX_ENC"
+    echo old > "$todos/$CTX_ENC/data.txt"
+    make_test_symlink "$outside/target" "$todos/$new_enc" || return $?
+    assert_refused_before_writes "move must refuse a symlinked legacy destination" \
+        "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+    rm "$todos/$new_enc"
+
+    echo file > "$todos/$new_enc"
+    assert_refused_before_writes "move must refuse a directory colliding with a file" \
+        "$SCRIPT" "$CTX_PROJ" "$new" -f || return 1
+
+    mv "$CTX_PROJ" "$new.real"
+    rm "$todos/$new_enc"
+    rm -rf "${todos:?}/$CTX_ENC"
+    echo file > "$todos/$CTX_ENC"
+    mkdir -p "$todos/$(encode_path "$new.real")"
+    assert_refused_before_writes "fix must refuse a file colliding with a directory" \
+        "$SCRIPT" --fix --from "$CTX_PROJ" --to "$new.real" -f || return 1
+    assert_eq "$(cat "$outside/target/data.txt")" keep "The symlink target must be untouched" || return 1
+}
+
+test_extra_dirs_nested_project() {
+    local proj="$TEST_DIR/work/proj" new="$TEST_DIR/work/dest"
+    mkdir -p "$proj/sub"
+    add_session "$(encode_path "$proj")" "$proj" root.jsonl
+    add_session "$(encode_path "$proj/sub")" "$proj/sub" sub.jsonl
+    index_project "$proj"
+    index_project "$proj/sub"
+    add_legacy_extras "$(encode_path "$proj")" root
+    add_legacy_extras "$(encode_path "$proj/sub")" sub
+    # A lookalike sibling without history evidence stays where it is
+    add_legacy_extras "$(encode_path "$TEST_DIR/work/proj-other")" other
+
+    "$SCRIPT" "$proj" "$new" -f || return 1
+
+    assert_legacy_extras "$(encode_path "$new")" root || return 1
+    assert_legacy_extras "$(encode_path "$new/sub")" sub || return 1
+    assert_no_legacy_extras "$(encode_path "$proj")" || return 1
+    assert_no_legacy_extras "$(encode_path "$proj/sub")" || return 1
+    assert_legacy_extras "$(encode_path "$TEST_DIR/work/proj-other")" other || return 1
+}
+
+test_extra_dirs_root_overlaps_child() {
+    setup_root_overlaps_child
+    local proj="$TEST_DIR/proj" new="$TEST_DIR/proj-sub"
+    add_legacy_extras "$(encode_path "$proj")" root
+    add_legacy_extras "$(encode_path "$proj/sub")" sub
+
+    "$SCRIPT" "$proj" "$new" -f || return 1
+
+    assert_root_overlaps_child_migrated || return 1
+    assert_legacy_extras "$(encode_path "$new")" root || return 1
+    assert_legacy_extras "$(encode_path "$new/sub")" sub || return 1
+    assert_no_legacy_extras "$(encode_path "$proj")" || return 1
+    if [[ -n "$(find "$MOCK_CLAUDE_DIR" -name '.clamp-*' -print)" ]]; then
+        echo "  Assertion failed: staging entries left behind"
+        return 1
+    fi
+}
+
+test_context_remove() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    # Session B is also referenced by another project's folder: its context
+    # must survive. Context of an unrelated session stays too.
+    local other="$TEST_DIR/work/other" output
+    mkdir -p "$other"
+    add_session "$(encode_path "$other")" "$other" "$CTX_B.jsonl"
+    index_project "$other"
+    add_session_context "$CTX_C" c
+    add_legacy_extras "$(encode_path "$other")" other
+
+    output=$("$SCRIPT" --remove "$CTX_PROJ" --dry-run 2>&1) || return 1
+    assert_output_has "$output" "6 item(s) for 1 session(s)" "Preview should count deletable context" || return 1
+    assert_output_has "$output" "Kept: 1 session(s)" "Preview should report shared sessions" || return 1
+    assert_output_has "$output" "todos/$CTX_ENC/" "Preview should list legacy entries" || return 1
+    assert_session_context "$CTX_A" present || return 1
+
+    "$SCRIPT" --remove "$CTX_PROJ" -f || return 1
+
+    assert_not_exists "$CTX_PROJ" || return 1
+    assert_session_context "$CTX_A" absent || return 1
+    assert_session_context "$CTX_B" present || return 1
+    assert_session_context "$CTX_C" present || return 1
+    assert_no_legacy_extras "$CTX_ENC" || return 1
+    assert_legacy_extras "$(encode_path "$other")" other || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT" "Global shell snapshots must never be deleted" || return 1
+}
+
+test_context_rejects_unsafe_session_ids() {
+    if [[ "$MSYS_HOST" == true ]]; then
+        log_skip "Windows filenames cannot contain * or brackets"
+        return 0
+    fi
+    setup_context_project
+    add_session "$CTX_ENC" "$CTX_PROJ" '*.jsonl'
+    add_session "$CTX_ENC" "$CTX_PROJ" 'a[b].jsonl'
+    add_session_context "$CTX_C" c
+    echo keep > "$MOCK_CLAUDE_DIR/todos/ab-agent-x.json"
+    echo keep > "$MOCK_CLAUDE_DIR/debug/ab.txt"
+
+    "$SCRIPT" --remove "$CTX_PROJ" -f || return 1
+
+    assert_session_context "$CTX_A" absent || return 1
+    assert_session_context "$CTX_C" present || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/todos/ab-agent-x.json" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/debug/ab.txt" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/shell-snapshots/$GLOBAL_SNAPSHOT" || return 1
+}
+
+test_context_pack_unpack() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    local new="$TEST_DIR/work/restored" new_enc archive="$TEST_DIR/ctx.claudepack"
+    local ctx_before listing before output
+    new_enc=$(encode_path "$new")
+    ctx_before=$(snapshot_session_context "$CTX_A" "$CTX_B")
+
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f || return 1
+
+    listing=$(list_archive "$archive")
+    assert_output_has "$listing" "session-context/file-history/$CTX_A/0123abcd@v1" "Archive should hold file-history" || return 1
+    assert_output_has "$listing" "session-context/todos/$CTX_B-agent-$CTX_B.json" "Archive should hold agent todos" || return 1
+    assert_output_has "$listing" "session-context/session-env/$CTX_B/hook-0.sh" "Archive should hold session-env" || return 1
+    assert_output_has "$listing" "extra-dirs/todos/$CTX_ENC/data.txt" "Archive should hold legacy entries" || return 1
+    if printf '%s\n' "$listing" | grep -qF -- "$GLOBAL_SNAPSHOT"; then
+        echo "  Assertion failed: global shell snapshots must not be packed"
+        return 1
+    fi
+    assert_output_has "$(cd "$TEST_DIR" && tar -xzOf ctx.claudepack manifest.json)" '"session_context"' \
+        "Manifest should summarize session context" || return 1
+
+    # A fresh machine: no context directories, one colliding debug log
+    rm -rf "$MOCK_CLAUDE_DIR/file-history" "$MOCK_CLAUDE_DIR/todos" "$MOCK_CLAUDE_DIR/tasks" \
+        "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/session-env"
+    mkdir -p "$MOCK_CLAUDE_DIR/debug"
+    echo local > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+    before=$(snapshot_tree "$MOCK_CLAUDE_DIR")
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "11 item(s) to restore" "Unpack preview should count restorable context" || return 1
+    assert_output_has "$output" "1 already present" "Unpack preview should report collisions" || return 1
+    assert_output_has "$output" "todos/$new_enc/" "Unpack preview should list legacy destinations" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$MOCK_CLAUDE_DIR")" "Unpack dry run must not change anything" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "already exists, kept" "Unpack should warn about the collision" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt")" local "An existing entry must not be clobbered" || return 1
+    printf 'a debug\n' > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+    assert_same_snapshot "$ctx_before" "$(snapshot_session_context "$CTX_A" "$CTX_B")" \
+        "Unpacked context should match the packed bytes and modes" || return 1
+    assert_legacy_extras "$new_enc" old || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" || return 1
+}
+
+test_context_unpack_old_archive() {
+    local stage="$TEST_DIR/oldpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" d
+    stage_minimal_archive "$stage" "$old"
+    write_archive "$stage" "$TEST_DIR/old.claudepack" "$old"
+
+    "$SCRIPT" --unpack "$TEST_DIR/old.claudepack" "$new" -f || return 1
+
+    assert_exists "$new/README.md" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")/$CTX_A.jsonl" || return 1
+    for d in file-history todos tasks debug session-env shell-snapshots; do
+        assert_not_exists "$MOCK_CLAUDE_DIR/$d" "An old archive must not create $d/" || return 1
+    done
+}
+
+test_context_unpack_refuses_unsafe_entries() {
+    local stage="$TEST_DIR/evilpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local sc="$TEST_DIR/evilpack/session-context"
+    stage_minimal_archive "$stage" "$old"
+    echo secret > "$TEST_DIR/secret"
+    mkdir -p "$sc/file-history/$CTX_A" "$sc/todos" "$sc/tasks/$CTX_A" "$sc/debug" "$sc/evil" "$TEST_DIR/elsewhere"
+    echo ok > "$sc/file-history/$CTX_A/ok@v1"
+    make_test_symlink "$TEST_DIR/secret" "$sc/todos/$CTX_A.json" || return $?
+    make_test_symlink "$TEST_DIR/secret" "$sc/tasks/$CTX_A/link" || return $?
+    echo x > "$sc/evil/$CTX_A"
+    echo x > "$sc/todos/$CTX_C.json"
+    echo x > "$sc/debug/$CTX_A.txt"
+    write_archive "$stage" "$TEST_DIR/evil.claudepack" "$old"
+    # A symlinked context directory is never written through
+    make_test_symlink "$TEST_DIR/elsewhere" "$MOCK_CLAUDE_DIR/debug" || return $?
+
+    "$SCRIPT" --unpack "$TEST_DIR/evil.claudepack" "$new" -f || return 1
+
+    assert_exists "$MOCK_CLAUDE_DIR/file-history/$CTX_A/ok@v1" "A safe entry should be restored" || return 1
+    if [[ -e "$MOCK_CLAUDE_DIR/todos/$CTX_A.json" || -L "$MOCK_CLAUDE_DIR/todos/$CTX_A.json" ]]; then
+        echo "  Assertion failed: a symlinked entry must not be restored"
+        return 1
+    fi
+    assert_not_exists "$MOCK_CLAUDE_DIR/tasks/$CTX_A" "An entry containing a symlink must not be restored" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/evil" "Unknown directories must not be restored" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/todos/$CTX_C.json" "Entries of sessions not in the archive must not be restored" || return 1
+    assert_not_exists "$TEST_DIR/elsewhere/$CTX_A.txt" "Nothing may be written through a symlinked directory" || return 1
+}
+
+test_context_info() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    local output needle
+    output=$("$SCRIPT" --info "$CTX_PROJ" 2>&1) || return 1
+    for needle in "Session-linked context (2 session(s)" "file-history: 2 item(s)" "todos: 4 item(s)" \
+        "tasks: 2 item(s)" "debug: 2 item(s)" "session-env: 2 item(s)" \
+        "Legacy per-project directories" "shell-snapshots/$CTX_ENC/"; do
+        assert_output_has "$output" "$needle" "Info should report: $needle" || return 1
+    done
+}
+
+test_prune_keeps_context_dirs() {
+    setup_context_project
+    local orphan="-orphaned-folder" before
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$orphan"
+    echo '{}' > "$MOCK_CLAUDE_DIR/projects/$orphan/$CTX_C.jsonl"
+    add_session_context "$CTX_C" c
+    add_legacy_extras "$orphan" orphan
+    before=$(for d in file-history todos tasks debug session-env shell-snapshots; do snapshot_tree "$MOCK_CLAUDE_DIR/$d"; done)
+
+    "$SCRIPT" --prune -f || return 1
+
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$orphan" || return 1
+    assert_same_snapshot "$before" \
+        "$(for d in file-history todos tasks debug session-env shell-snapshots; do snapshot_tree "$MOCK_CLAUDE_DIR/$d"; done)" \
+        "Prune must never touch context directories" || return 1
+}
+
+# Assert that command output does not contain a fixed string
+assert_output_lacks() {
+    local output="$1"
+    local needle="$2"
+    local msg="$3"
+    if grep -qF -- "$needle" <<< "$output"; then
+        echo "  Assertion failed: $msg"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+}
+
 # Print every path under $1, with size and checksum for files, so a second
 # snapshot shows any write, rename, deletion or new backup file.
 tree_snapshot() {
@@ -4095,6 +4673,2866 @@ test_fix_auto_without_history_file() {
     assert_exists "$projects/-orphan/s.jsonl" 'A dry run must not remove sessions'
 }
 
+# /work/proj/api and /work/proj-api share one encoded name. Only the sibling
+# is indexed and owns the legacy entries; no history folder exists.
+test_context_shared_root_legacy_only() {
+    local nested="$TEST_DIR/work/proj/api" sibling="$TEST_DIR/work/proj-api"
+    local dest="$TEST_DIR/work/dest" archive="$TEST_DIR/api.claudepack" enc output
+    mkdir -p "$nested" "$sibling"
+    enc=$(encode_path "$sibling")
+    assert_eq "$(encode_path "$nested")" "$enc" "Fixture: both paths must share one encoded name" || return 1
+    index_project "$sibling"
+    add_legacy_extras "$enc" sibling
+
+    assert_refused_before_writes "remove must refuse a root shared with a live sibling" \
+        "$SCRIPT" --remove "$nested" -f || return 1
+    assert_refused_before_writes "move must refuse a root shared with a live sibling" \
+        "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_refused_before_writes "pack must refuse a root shared with a live sibling" \
+        "$SCRIPT" --pack "$nested" "$archive" -f || return 1
+    assert_not_exists "$archive" "No archive may be written for an ambiguous root" || return 1
+    mv "$nested" "$dest"
+    assert_refused_before_writes "fix must refuse a root shared with a live sibling" \
+        "$SCRIPT" --fix --from "$nested" --to "$dest" -f || return 1
+    mv "$dest" "$nested"
+
+    output=$("$SCRIPT" --info "$nested" 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "ambiguous owner" "Info should flag the shared encoded name" || return 1
+    assert_output_has "$output" "$sibling" "Info should name the competing project" || return 1
+    assert_legacy_extras "$enc" sibling || return 1
+    assert_dir_exists "$sibling" || return 1
+
+    # Without a competing live owner the nested path moves cleanly
+    rm -rf "$sibling"
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+    "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_legacy_extras "$(encode_path "$dest")" sibling || return 1
+    assert_no_legacy_extras "$enc" || return 1
+}
+
+# Both paths are indexed and both have transcripts in the one shared folder
+test_context_shared_root_dual_indexed() {
+    local nested="$TEST_DIR/work/proj/api" sibling="$TEST_DIR/work/proj-api"
+    local dest="$TEST_DIR/work/dest" archive="$TEST_DIR/api.claudepack" enc output
+    mkdir -p "$nested" "$sibling"
+    enc=$(encode_path "$sibling")
+    add_session "$enc" "$nested" "$CTX_A.jsonl"
+    add_session "$enc" "$sibling" "$CTX_B.jsonl"
+    index_project "$nested"
+    index_project "$sibling"
+    add_session_context "$CTX_A" a
+    add_session_context "$CTX_B" b
+    add_legacy_extras "$enc" sibling
+
+    assert_refused_before_writes "remove must refuse a shared history folder" \
+        "$SCRIPT" --remove "$nested" -f || return 1
+    assert_refused_before_writes "move must refuse a shared history folder" \
+        "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_refused_before_writes "pack must refuse a shared history folder" \
+        "$SCRIPT" --pack "$nested" "$archive" -f || return 1
+    assert_not_exists "$archive" "No archive may be written for an ambiguous root" || return 1
+    mv "$nested" "$dest"
+    assert_refused_before_writes "fix must refuse a shared history folder" \
+        "$SCRIPT" --fix --from "$nested" --to "$dest" -f || return 1
+    mv "$dest" "$nested"
+
+    output=$("$SCRIPT" --info "$nested" 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "ambiguous owner" "Info should flag the shared history folder" || return 1
+    assert_session_context "$CTX_A" present || return 1
+    assert_session_context "$CTX_B" present || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$enc/$CTX_B.jsonl" || return 1
+    assert_legacy_extras "$enc" sibling || return 1
+}
+
+# A same-encoding rename (my_app -> my-app) has no competing owner: the
+# destination itself never competes
+test_context_same_encoding_fix_not_refused() {
+    local old="$TEST_DIR/work/my_app" new="$TEST_DIR/work/my-app" enc
+    mkdir -p "$old"
+    enc=$(encode_path "$old")
+    add_session "$enc" "$old" "$CTX_A.jsonl"
+    index_project "$old"
+    add_legacy_extras "$enc" same
+    mv "$old" "$new"
+
+    "$SCRIPT" --fix --from "$old" --to "$new" -f || return 1
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$new\"" "The index should follow the rename" || return 1
+    assert_legacy_extras "$enc" same || return 1
+}
+
+# More session IDs than a pipe buffer holds, with the context's session
+# sorting first: membership checks must not die of SIGPIPE under pipefail
+test_context_unpack_large_session_list() {
+    local proj="$TEST_DIR/work/proj" new="$TEST_DIR/work/restored"
+    local archive="$TEST_DIR/big.claudepack" enc i id output
+    mkdir -p "$proj"
+    enc=$(encode_path "$proj")
+    add_session "$enc" "$proj" "$CTX_A.jsonl"
+    index_project "$proj"
+    for ((i = 0; i < 3000; i++)); do
+        printf -v id 'f%07d-aaaa-4bbb-8ccc-000000000001' "$i"
+        printf '{}\n' > "$MOCK_CLAUDE_DIR/projects/$enc/$id.jsonl"
+    done
+    mkdir -p "$MOCK_CLAUDE_DIR/debug"
+    echo roundtrip > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+    "$SCRIPT" --pack "$proj" "$archive" -f > /dev/null 2>&1 || return 1
+    assert_output_has "$(list_archive "$archive")" "session-context/debug/$CTX_A.txt" "The log should be packed" || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "1 item(s) to restore" "Preview should count the log" || return 1
+    assert_output_lacks "$output" "unexpected" "Preview must not call the log unexpected" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "unexpected" "Unpack must not call the log unexpected" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" roundtrip "The log should be restored" || return 1
+}
+
+# Top-level session-context/ and extra-dirs/ members that are symlinks are
+# never followed, in the preview or the restore
+test_context_unpack_refuses_symlinked_roots() {
+    local stage="$TEST_DIR/linkpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local output new_enc
+    new_enc=$(encode_path "$new")
+    stage_minimal_archive "$stage" "$old"
+    mkdir -p "$TEST_DIR/outside-ctx/debug" "$TEST_DIR/outside-legacy/debug"
+    echo outside > "$TEST_DIR/outside-ctx/debug/$CTX_A.txt"
+    echo outside > "$TEST_DIR/outside-legacy/debug/$(encode_path "$old")"
+    make_test_symlink "$TEST_DIR/outside-ctx" "$stage/session-context" || return $?
+    make_test_symlink "$TEST_DIR/outside-legacy" "$stage/extra-dirs" || return $?
+    write_archive "$stage" "$TEST_DIR/link.claudepack" "$old"
+
+    output=$("$SCRIPT" --unpack "$TEST_DIR/link.claudepack" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "to restore" "Preview must not count context behind a symlinked root" || return 1
+    assert_output_lacks "$output" "debug/$new_enc" "Preview must not list legacy entries behind a symlinked root" || return 1
+
+    output=$("$SCRIPT" --unpack "$TEST_DIR/link.claudepack" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "symlink" "Unpack should warn about the symlinked root" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "Context behind a symlinked root must not be restored" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$new_enc" "Legacy entries behind a symlinked root must not be restored" || return 1
+    assert_exists "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" "The rest of the archive should unpack" || return 1
+}
+
+# Replace a staged or local <id>.jsonl with a directory or a dangling symlink
+make_fake_transcript() {
+    local kind="$1" path="$2"
+    rm -rf "$path"
+    if [[ "$kind" == dir ]]; then
+        mkdir -p "$path"
+    else
+        make_test_symlink absent "$path"
+    fi
+}
+
+# Only a regular transcript proves that a session belongs to the project
+test_context_fake_transcripts_not_evidence() {
+    local proj="$TEST_DIR/work/proj" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local kind enc stage output rc
+    enc=$(encode_path "$proj")
+    for kind in dir link; do
+        # Local history folder: info, pack and remove
+        mkdir -p "$proj" "$MOCK_CLAUDE_DIR/projects/$enc" "$MOCK_CLAUDE_DIR/debug"
+        index_project "$proj"
+        rc=0
+        make_fake_transcript "$kind" "$MOCK_CLAUDE_DIR/projects/$enc/$CTX_A.jsonl" || rc=$?
+        [[ $rc -eq 0 ]] || return $rc
+        echo local > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+        output=$("$SCRIPT" --info "$proj" 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "Session-linked context: none found" "Info must not count a fake $kind transcript" || return 1
+        "$SCRIPT" --pack "$proj" "$TEST_DIR/$kind.claudepack" -f > /dev/null 2>&1 || return 1
+        assert_output_lacks "$(list_archive "$TEST_DIR/$kind.claudepack")" "session-context/" \
+            "Pack must not include context for a fake $kind transcript" || return 1
+        "$SCRIPT" --remove "$proj" -f > /dev/null 2>&1 || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" local \
+            "Remove must keep context of a fake $kind transcript" || return 1
+        rm -f "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+
+        # Archive: a fake transcript does not authorize a restore
+        stage="$TEST_DIR/fake-$kind"
+        stage_minimal_archive "$stage" "$old"
+        rc=0
+        make_fake_transcript "$kind" "$stage/sessions/$CTX_A.jsonl" || rc=$?
+        [[ $rc -eq 0 ]] || return $rc
+        mkdir -p "$stage/session-context/debug"
+        echo archived > "$stage/session-context/debug/$CTX_A.txt"
+        write_archive "$stage" "$TEST_DIR/fake-$kind.claudepack" "$old"
+        output=$("$SCRIPT" --unpack "$TEST_DIR/fake-$kind.claudepack" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_lacks "$output" "1 item(s) to restore" "Preview must not count context of a fake $kind transcript" || return 1
+        output=$("$SCRIPT" --unpack "$TEST_DIR/fake-$kind.claudepack" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "Unpack must not restore context of a fake $kind transcript" || return 1
+        rm -rf "$new" "$MOCK_CLAUDE_DIR/projects/$(encode_path "$new")"
+    done
+}
+
+# A session also referenced from a folder whose name starts with two dots
+# keeps its context on remove (transcript and subagent folder forms)
+test_context_remove_keeps_dotdot_shared_session() {
+    local form owner
+    for form in transcript subdir; do
+        setup_context_project
+        owner="$MOCK_CLAUDE_DIR/projects/..other"
+        rm -rf "$owner"
+        mkdir -p "$owner"
+        if [[ "$form" == transcript ]]; then
+            echo '{}' > "$owner/$CTX_A.jsonl"
+        else
+            mkdir -p "$owner/$CTX_A"
+        fi
+        "$SCRIPT" --remove "$CTX_PROJ" -f > /dev/null 2>&1 || return 1
+        assert_session_context "$CTX_A" present || { echo "  ($form form in ..other)"; return 1; }
+        assert_session_context "$CTX_B" absent || return 1
+        assert_dir_exists "$owner" || return 1
+        rm -rf "$owner"
+    done
+}
+
+# Entries that contain a symlink are skipped already in the pack plan, so
+# the preview counts exactly what the archive will hold
+test_context_pack_preview_skips_symlinks() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" output
+    make_test_symlink 1.json "$MOCK_CLAUDE_DIR/tasks/$CTX_A/link" || return $?
+
+    output=$("$SCRIPT" --pack "$CTX_PROJ" "$archive" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "contains a symlink" "Preview should warn about the skipped entry" || return 1
+    assert_output_has "$output" "11 item(s) for 2 session(s)" "Preview should not count the skipped entry" || return 1
+    assert_output_has "$output" "tasks: 1 item(s)" "Preview should count only the safe tasks entry" || return 1
+
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    assert_output_has "$(cd "$TEST_DIR" && tar -xzOf ctx.claudepack manifest.json)" '"entries": 11' \
+        "The manifest should match the preview" || return 1
+}
+
+# A failed unpack removes the context it restored and the context parent
+# directories it created, and nothing else
+test_context_unpack_rollback_removes_new_parents() {
+    setup_context_project
+    add_legacy_extras "$CTX_ENC" old
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" before
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+
+    # Pre-existing parents (debug/, shell-snapshots/) with entries to keep;
+    # file-history/, todos/, tasks/ and session-env/ do not exist yet
+    rm -rf "$MOCK_CLAUDE_DIR/file-history" "$MOCK_CLAUDE_DIR/todos" "$MOCK_CLAUDE_DIR/tasks" \
+        "$MOCK_CLAUDE_DIR/session-env" "$MOCK_CLAUDE_DIR/debug/$CTX_ENC" \
+        "$MOCK_CLAUDE_DIR/shell-snapshots/$CTX_ENC" "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt"
+    echo local > "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+    # Force a failure after the context restore: appending to the history
+    # index fails when it is a directory (also as root)
+    rm "$MOCK_CLAUDE_DIR/history.jsonl"
+    mkdir "$MOCK_CLAUDE_DIR/history.jsonl"
+    before=$(snapshot_claude)
+
+    if "$SCRIPT" --unpack "$archive" "$new" -f; then
+        echo "  Assertion failed: unpack should fail when the history index cannot be written"
+        return 1
+    fi
+    assert_same_snapshot "$before" "$(snapshot_claude)" \
+        "Rollback should restore the Claude dir byte for byte, without new empty parents" || return 1
+    assert_not_exists "$new" || return 1
+}
+
+# The unpack preview shows a regular legacy file without a trailing slash
+test_context_unpack_preview_regular_legacy_file() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" new_enc output
+    new_enc=$(encode_path "$new")
+    echo "legacy log" > "$MOCK_CLAUDE_DIR/debug/$CTX_ENC"
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_ENC"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    if ! grep -qx -- "  debug/$new_enc" <<< "$output"; then
+        echo "  Assertion failed: a regular legacy file must be shown without a trailing slash"
+        printf '%s\n' "$output" | sed 's/^/    /'
+        return 1
+    fi
+    "$SCRIPT" --unpack "$archive" "$new" -f > /dev/null 2>&1 || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$new_enc" 2>/dev/null)" "legacy log" "The legacy file should be restored" || return 1
+}
+
+# QA v2: on a case-insensitive filesystem /work/proj/api and /work/Proj-api
+# encode to -...-proj-api and -...-Proj-api, two names that address the same
+# legacy entries. No history folder exists, so only the legacy entries
+# prove that the live sibling owns them.
+setup_case_alias_legacy() {
+    CASE_NESTED="$TEST_DIR/work/proj/api"
+    CASE_SIBLING="$TEST_DIR/work/Proj-api"
+    mkdir -p "$CASE_NESTED" "$CASE_SIBLING"
+    CASE_SIB_ENC=$(encode_path "$CASE_SIBLING")
+    index_project "$CASE_SIBLING"
+    add_legacy_extras "$CASE_SIB_ENC" sibling
+}
+
+# Refusals for both case-alias variants: nothing may change, no archive
+assert_case_alias_refusals() {
+    local dest="$TEST_DIR/work/dest" archive="$TEST_DIR/api.claudepack" output
+    assert_refused_before_writes "remove must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --remove "$CASE_NESTED" -f || return 1
+    assert_refused_before_writes "move must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" "$CASE_NESTED" "$dest" -f || return 1
+    assert_refused_before_writes "pack must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --pack "$CASE_NESTED" "$archive" -f || return 1
+    assert_not_exists "$archive" "No archive may be written for an ambiguous root" || return 1
+    mv "$CASE_NESTED" "$dest"
+    assert_refused_before_writes "fix must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --fix --from "$CASE_NESTED" --to "$dest" -f || return 1
+    mv "$dest" "$CASE_NESTED"
+
+    output=$("$SCRIPT" --info "$CASE_NESTED" 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "ambiguous owner" "Info should flag the case-aliased legacy entries" || return 1
+    assert_output_has "$output" "$CASE_SIBLING" "Info should name the competing project" || return 1
+    assert_legacy_extras "$CASE_SIB_ENC" sibling || return 1
+    assert_dir_exists "$CASE_SIBLING" || return 1
+}
+
+test_context_case_alias_legacy_only() {
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    setup_case_alias_legacy
+    assert_eq "$(encode_path "$CASE_NESTED")" "$(encode_path "$TEST_DIR/work/proj-api")" \
+        "Fixture: the nested path must encode to the lower-case name" || return 1
+    assert_case_alias_refusals
+}
+
+test_context_case_alias_dual_indexed() {
+    if ! fs_is_case_insensitive; then
+        log_skip "Filesystem is case-sensitive, skipping"
+        return 0
+    fi
+    setup_case_alias_legacy
+    index_project "$CASE_NESTED"
+    assert_case_alias_refusals || return 1
+
+    # Automatic fix: the nested project moved to /work/new/api, the only
+    # match; the sibling's entries must not follow it
+    mkdir -p "$TEST_DIR/work/new"
+    mv "$CASE_NESTED" "$TEST_DIR/work/new/api"
+    assert_refused_before_writes "automatic fix must refuse case-aliased legacy entries of a live sibling" \
+        "$SCRIPT" --fix -f || return 1
+    assert_legacy_extras "$CASE_SIB_ENC" sibling || return 1
+    assert_no_legacy_extras "$(encode_path "$TEST_DIR/work/new/api")" || return 1
+}
+
+# On a case-sensitive filesystem the two names are different entries: the
+# nested project's own legacy entries move and the sibling's stay
+test_context_case_names_distinct_when_case_sensitive() {
+    if fs_is_case_insensitive; then
+        log_skip "Filesystem is case-insensitive, skipping"
+        return 0
+    fi
+    local nested="$TEST_DIR/work/proj/api" sibling="$TEST_DIR/work/Proj-api" dest="$TEST_DIR/work/dest"
+    mkdir -p "$nested" "$sibling"
+    index_project "$sibling"
+    index_project "$nested"
+    add_legacy_extras "$(encode_path "$sibling")" sibling
+    add_legacy_extras "$(encode_path "$nested")" nested
+    "$SCRIPT" "$nested" "$dest" -f || return 1
+    assert_legacy_extras "$(encode_path "$sibling")" sibling || return 1
+    assert_legacy_extras "$(encode_path "$dest")" nested || return 1
+}
+
+# QA v2: moving or fixing /work/dest to /work/proj/api must not merge its
+# legacy entries into those of the unrelated live project /work/proj-api
+setup_destination_owner() {
+    DST_SOURCE="$TEST_DIR/work/dest"
+    DST_TARGET="$TEST_DIR/work/proj/api"
+    DST_OWNER="$TEST_DIR/work/proj-api"
+    mkdir -p "$DST_SOURCE" "$DST_OWNER" "$TEST_DIR/work/proj"
+    index_project "$DST_OWNER"
+    index_project "$DST_SOURCE"
+    DST_OWNER_ENC=$(encode_path "$DST_OWNER")
+    mkdir -p "$MOCK_CLAUDE_DIR/debug/$DST_OWNER_ENC" "$MOCK_CLAUDE_DIR/debug/$(encode_path "$DST_SOURCE")"
+    echo other > "$MOCK_CLAUDE_DIR/debug/$DST_OWNER_ENC/other"
+    echo own > "$MOCK_CLAUDE_DIR/debug/$(encode_path "$DST_SOURCE")/own"
+}
+
+test_extra_dirs_refuse_third_party_destination_owner() {
+    local output
+    setup_destination_owner
+    assert_refused_before_writes "move must refuse to merge into a live third party's legacy entry" \
+        "$SCRIPT" "$DST_SOURCE" "$DST_TARGET" -f || return 1
+    output=$("$SCRIPT" "$DST_SOURCE" "$DST_TARGET" -f 2>&1) || true
+    assert_output_has "$output" "$DST_OWNER" "The refusal should name the live owner" || return 1
+
+    mv "$DST_SOURCE" "$DST_TARGET"
+    assert_refused_before_writes "fix must refuse to merge into a live third party's legacy entry" \
+        "$SCRIPT" --fix --from "$DST_SOURCE" --to "$DST_TARGET" -f || return 1
+    assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$DST_OWNER_ENC")" other "The owner's entry must stay its own" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$(encode_path "$DST_SOURCE")/own")" own "The source entry must stay" || return 1
+}
+
+# Controls: a destination legacy entry that belongs to the destination path
+# itself (an earlier project at that path) is merged as before, also when
+# no third party is involved
+test_extra_dirs_destination_own_entry_merges() {
+    local op src="$TEST_DIR/work/src" dest="$TEST_DIR/work/dest" dest_enc
+    dest_enc=$(encode_path "$dest")
+    for op in move fix; do
+        rm -rf "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/debug"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        mkdir -p "$src" "$MOCK_CLAUDE_DIR/debug/$dest_enc" "$MOCK_CLAUDE_DIR/debug/$(encode_path "$src")"
+        index_project "$src"
+        index_project "$dest"
+        echo earlier > "$MOCK_CLAUDE_DIR/debug/$dest_enc/earlier"
+        echo own > "$MOCK_CLAUDE_DIR/debug/$(encode_path "$src")/own"
+        if [[ "$op" == move ]]; then
+            "$SCRIPT" "$src" "$dest" -f || return 1
+        else
+            mv "$src" "$dest"
+            "$SCRIPT" --fix --from "$src" --to "$dest" -f || return 1
+        fi
+        assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$dest_enc" | tr '\n' ' ')" "earlier own " \
+            "$op should merge into the destination's own legacy entry" || return 1
+    done
+}
+
+# QA v2: a crafted archive whose sessions/<id>.jsonl is a hard link record
+# (tar type h) is not a regular transcript; preview and restore must agree
+test_context_unpack_hardlink_transcript() {
+    local stage="$TEST_DIR/hardpack" old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored"
+    local archive="$TEST_DIR/hard.claudepack" preview output
+    stage_minimal_archive "$stage" "$old"
+    rm "$stage/sessions/$CTX_A.jsonl"
+    if ! ln "$stage/project/README.md" "$stage/sessions/$CTX_A.jsonl" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    mkdir -p "$stage/session-context/debug"
+    echo archived > "$stage/session-context/debug/$CTX_A.txt"
+    write_archive "$stage" "$archive" "$old"
+    if ! (cd "$TEST_DIR" && tar -tvzf hard.claudepack) | grep -q "^h.*sessions/$CTX_A\.jsonl"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+
+    preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+    assert_output_lacks "$preview" "to restore" "Preview must not count context of a hard-linked transcript" || return 1
+    assert_output_has "$preview" "unexpected archive entry: session-context/debug/$CTX_A.txt" \
+        "Preview should call the log unexpected" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "unexpected archive entry: session-context/debug/$CTX_A.txt" \
+        "Unpack should call the log unexpected, like the preview" || return 1
+    assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+        "Unpack should restore what the preview announced" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "The log of a hard-linked transcript must not be restored" || return 1
+}
+
+# Control: a native pack of two locally hard-linked transcripts stores
+# regular members and restores the context of both sessions
+test_context_pack_unpack_local_hardlinks() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" output
+    rm "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_B.jsonl"
+    if ! ln "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_A.jsonl" "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_B.jsonl" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "2 item(s) to restore" "Preview should count both logs" || return 1
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Restored 2 session-linked context item(s)" "Unpack should restore both logs" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" "a debug" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt" 2>/dev/null)" "b debug" || return 1
+}
+
+# QA v3 Case A: moving or fixing /work/proj to /work/dest maps the nested
+# project proj/api/service to dest/api/service, whose encoded name is that
+# of the unrelated live project dest/api-service. Its legacy entry must not
+# take the nested project's data, although it lies in the destination tree.
+setup_nested_destination_sibling() {
+    local w="$TEST_DIR/work"
+    NDS_SOURCE="$w/proj"
+    NDS_DEST="$w/dest"
+    NDS_NESTED="$w/proj/api/service"
+    NDS_SIBLING="$w/dest/api-service"
+    mkdir -p "$NDS_NESTED" "$w/proj/api-service"
+    index_project "$NDS_SOURCE"
+    index_project "$NDS_NESTED"
+    index_project "$NDS_SIBLING"
+    add_session "$(encode_path "$NDS_NESTED")" "$NDS_NESTED" "$CTX_A.jsonl"
+    NDS_NESTED_ENC=$(encode_path "$NDS_NESTED")
+    NDS_SIBLING_ENC=$(encode_path "$NDS_SIBLING")
+    add_legacy_extras "$NDS_NESTED_ENC" nested
+    add_legacy_extras "$NDS_SIBLING_ENC" sibling
+}
+
+test_extra_dirs_refuse_nested_destination_sibling_owner() {
+    local output
+    setup_nested_destination_sibling
+    assert_eq "$(encode_path "$NDS_DEST/api/service")" "$NDS_SIBLING_ENC" \
+        "Fixture: the mapped nested destination must share the sibling's encoded name" || return 1
+    assert_refused_before_writes "move must refuse to merge a nested entry into a live sibling's legacy entry" \
+        "$SCRIPT" "$NDS_SOURCE" "$NDS_DEST" -f || return 1
+    output=$("$SCRIPT" "$NDS_SOURCE" "$NDS_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$NDS_SIBLING" "The move refusal should name the live owner" || return 1
+
+    mv "$NDS_SOURCE" "$NDS_DEST"
+    assert_dir_exists "$NDS_SIBLING" "Fixture: the sibling must be a live directory for the fix" || return 1
+    assert_refused_before_writes "fix must refuse to merge a nested entry into a live sibling's legacy entry" \
+        "$SCRIPT" --fix --from "$NDS_SOURCE" --to "$NDS_DEST" -f || return 1
+    output=$("$SCRIPT" --fix --from "$NDS_SOURCE" --to "$NDS_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$NDS_SIBLING" "The fix refusal should name the live owner" || return 1
+    assert_legacy_extras "$NDS_NESTED_ENC" nested || return 1
+    assert_legacy_extras "$NDS_SIBLING_ENC" sibling || return 1
+}
+
+# QA v3 Case B: /work/proj and its child /work/proj/api are both indexed
+# with legacy entries but have no history folders, so the child is not part
+# of the plan and its entry stays. Moving or fixing proj to proj-api would
+# merge the root's entry into the child's (same encoded name).
+setup_unmigrated_child_at_new_root() {
+    UCR_SOURCE="$TEST_DIR/work/proj"
+    UCR_CHILD="$TEST_DIR/work/proj/api"
+    UCR_DEST="$TEST_DIR/work/proj-api"
+    mkdir -p "$UCR_CHILD"
+    index_project "$UCR_SOURCE"
+    index_project "$UCR_CHILD"
+    UCR_SOURCE_ENC=$(encode_path "$UCR_SOURCE")
+    UCR_CHILD_ENC=$(encode_path "$UCR_CHILD")
+    add_legacy_extras "$UCR_SOURCE_ENC" root
+    add_legacy_extras "$UCR_CHILD_ENC" child
+}
+
+test_extra_dirs_refuse_unmigrated_child_at_new_root() {
+    local output
+    setup_unmigrated_child_at_new_root
+    assert_eq "$(encode_path "$UCR_DEST")" "$UCR_CHILD_ENC" \
+        "Fixture: the new root must share the child's encoded name" || return 1
+    assert_refused_before_writes "move must refuse to merge the root entry into an unmigrated child's entry" \
+        "$SCRIPT" "$UCR_SOURCE" "$UCR_DEST" -f || return 1
+    output=$("$SCRIPT" "$UCR_SOURCE" "$UCR_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$UCR_CHILD" "The move refusal should name the child" || return 1
+
+    mv "$UCR_SOURCE" "$UCR_DEST"
+    assert_refused_before_writes "fix must refuse to merge the root entry into an unmigrated child's entry" \
+        "$SCRIPT" --fix --from "$UCR_SOURCE" --to "$UCR_DEST" -f || return 1
+    output=$("$SCRIPT" --fix --from "$UCR_SOURCE" --to "$UCR_DEST" -f 2>&1) || true
+    assert_output_has "$output" "$UCR_CHILD" "The fix refusal should name the child" || return 1
+    assert_legacy_extras "$UCR_SOURCE_ENC" root || return 1
+    assert_legacy_extras "$UCR_CHILD_ENC" child || return 1
+}
+
+# Control: a nested project whose mapped destination already has its own
+# legacy entry (an earlier project at exactly that path) merges into it
+test_extra_dirs_nested_destination_own_entry_merges() {
+    local op w="$TEST_DIR/work" src nested dest target nested_enc target_enc
+    src="$w/proj"
+    nested="$w/proj/api/service"
+    dest="$w/dest"
+    target="$w/dest/api/service"
+    nested_enc=$(encode_path "$nested")
+    target_enc=$(encode_path "$target")
+    for op in move fix; do
+        rm -rf "$w" "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/projects"
+        mkdir -p "$MOCK_CLAUDE_DIR/projects"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        mkdir -p "$nested" "$MOCK_CLAUDE_DIR/debug/$nested_enc" "$MOCK_CLAUDE_DIR/debug/$target_enc"
+        index_project "$src"
+        index_project "$nested"
+        index_project "$target"
+        add_session "$nested_enc" "$nested" "$CTX_A.jsonl"
+        echo incoming > "$MOCK_CLAUDE_DIR/debug/$nested_enc/own"
+        echo earlier > "$MOCK_CLAUDE_DIR/debug/$target_enc/earlier"
+        if [[ "$op" == move ]]; then
+            "$SCRIPT" "$src" "$dest" -f || return 1
+        else
+            mv "$src" "$dest"
+            "$SCRIPT" --fix --from "$src" --to "$dest" -f || return 1
+        fi
+        assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$target_enc" | tr '\n' ' ')" "earlier own " \
+            "$op should merge the nested entry into its own mapped destination entry" || return 1
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$nested_enc" "$op should migrate the nested entry" || return 1
+    done
+}
+
+# QA v3: an unrelated regular member whose name ends in " sessions/<id>.jsonl"
+# must not make a hard link record sessions/<id>.jsonl count as a regular
+# transcript. Preview and restore must behave like the plain hard link case.
+test_context_unpack_hardlink_transcript_name_suffix() {
+    local variant stage old="$TEST_DIR/work/orig" new archive preview output w
+    for variant in "project/example sessions" "sessions/sub sessions"; do
+        rm -rf "$TEST_DIR/hardpack" "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/projects"
+        mkdir -p "$MOCK_CLAUDE_DIR/projects"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        stage="$TEST_DIR/hardpack"
+        new="$TEST_DIR/work/restored"
+        archive="$TEST_DIR/hard.claudepack"
+        rm -f "$archive"
+        stage_minimal_archive "$stage" "$old"
+        echo '{}' > "$stage/project/marker"
+        rm "$stage/sessions/$CTX_A.jsonl"
+        if ! ln "$stage/project/marker" "$stage/sessions/$CTX_A.jsonl" 2>/dev/null; then
+            log_skip "Hard links are unavailable, skipping"
+            return 0
+        fi
+        mkdir -p "$stage/$variant" "$stage/session-context/debug"
+        echo unrelated > "$stage/$variant/$CTX_A.jsonl"
+        echo archived > "$stage/session-context/debug/$CTX_A.txt"
+        write_archive "$stage" "$archive" "$old"
+        if ! (cd "$TEST_DIR" && tar -tvzf hard.claudepack) | grep -q "^h.* sessions/$CTX_A\.jsonl link to"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+        if ! (cd "$TEST_DIR" && tar -tzf hard.claudepack) | grep -qxF -- "$variant/$CTX_A.jsonl"; then
+            echo "  Assertion failed: fixture must hold the regular member $variant/$CTX_A.jsonl"
+            return 1
+        fi
+
+        preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+        w="unexpected archive entry: session-context/debug/$CTX_A.txt"
+        assert_output_lacks "$preview" "to restore" "[$variant] Preview must not count context of a hard-linked transcript" || return 1
+        assert_output_has "$preview" "$w" "[$variant] Preview should call the log unexpected" || return 1
+
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(grep -cF -- "$w" <<< "$output")" "2" \
+            "[$variant] Unpack should warn in its preview and its restore, like the plain case" || return 1
+        assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+            "[$variant] Unpack should restore what the preview announced" || return 1
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+            "[$variant] The log of a hard-linked transcript must not be restored" || return 1
+    done
+}
+
+# Empty the mock Claude dir's history, index and legacy entries, and the
+# work tree, between the cases of one test
+reset_extra_dirs_fixture() {
+    local extra
+    rm -rf "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/projects"
+    for extra in $LEGACY_EXTRA_DIRS; do
+        rm -rf "${MOCK_CLAUDE_DIR:?}/$extra"
+    done
+    mkdir -p "$MOCK_CLAUDE_DIR/projects"
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+}
+
+# QA v4: the live nested project proj/api/service (on disk and indexed)
+# also records the obsolete cwd proj/api-service (gone and unindexed), in
+# the same transcript ($1 = same) or in another one ($1 = separate). Both
+# encode to the nested history folder. Moving or fixing proj to dest maps
+# the obsolete path to the live, indexed sibling dest/api-service.
+setup_stale_cwd_sibling() {
+    local layout="$1" w="$TEST_DIR/work"
+    SCS_SOURCE="$w/proj"
+    SCS_DEST="$w/dest"
+    SCS_NESTED="$w/proj/api/service"
+    SCS_STALE="$w/proj/api-service"
+    SCS_SIBLING="$w/dest/api-service"
+    mkdir -p "$SCS_NESTED"
+    index_project "$SCS_SOURCE"
+    index_project "$SCS_NESTED"
+    index_project "$SCS_SIBLING"
+    SCS_NESTED_ENC=$(encode_path "$SCS_NESTED")
+    SCS_SIBLING_ENC=$(encode_path "$SCS_SIBLING")
+    add_session "$SCS_NESTED_ENC" "$SCS_NESTED" "$CTX_A.jsonl"
+    if [[ "$layout" == same ]]; then
+        printf '{"type":"session","cwd":"%s"}\n' "$(json_esc "$SCS_STALE")" \
+            >> "$MOCK_CLAUDE_DIR/projects/$SCS_NESTED_ENC/$CTX_A.jsonl"
+    else
+        add_session "$SCS_NESTED_ENC" "$SCS_STALE" "$CTX_B.jsonl"
+    fi
+    add_legacy_extras "$SCS_NESTED_ENC" nested
+    add_legacy_extras "$SCS_SIBLING_ENC" sibling
+}
+
+# The stale cwd must not exempt the sibling from the destination owner
+# check: current evidence (the indexed, existing proj/api/service) names
+# the only project of the pair
+test_extra_dirs_refuse_stale_cwd_sibling_exemption() {
+    local layout op output
+    for layout in same separate; do
+        for op in move fix; do
+            reset_extra_dirs_fixture
+            setup_stale_cwd_sibling "$layout"
+            assert_eq "$(encode_path "$SCS_STALE")" "$SCS_NESTED_ENC" \
+                "Fixture: the stale cwd must encode to the nested history folder" || return 1
+            assert_eq "$(encode_path "$SCS_DEST/api/service")" "$SCS_SIBLING_ENC" \
+                "Fixture: the mapped nested destination must share the sibling's encoded name" || return 1
+            if [[ "$op" == move ]]; then
+                assert_refused_before_writes "[$layout] move must not let a stale cwd exempt a live sibling" \
+                    "$SCRIPT" "$SCS_SOURCE" "$SCS_DEST" -f || return 1
+                output=$("$SCRIPT" "$SCS_SOURCE" "$SCS_DEST" -f 2>&1) || true
+            else
+                mv "$SCS_SOURCE" "$SCS_DEST"
+                mkdir -p "$SCS_SIBLING"
+                assert_refused_before_writes "[$layout] fix must not let a stale cwd exempt a live sibling" \
+                    "$SCRIPT" --fix --from "$SCS_SOURCE" --to "$SCS_DEST" -f || return 1
+                output=$("$SCRIPT" --fix --from "$SCS_SOURCE" --to "$SCS_DEST" -f 2>&1) || true
+            fi
+            assert_output_has "$output" "$SCS_SIBLING" "[$layout] The $op refusal should name the live owner" || return 1
+            assert_legacy_extras "$SCS_NESTED_ENC" nested || return 1
+            assert_legacy_extras "$SCS_SIBLING_ENC" sibling || return 1
+        done
+    done
+}
+
+# After a manual mv only cwd evidence is left. One unindexed cwd
+# (proj/api/service) identifies the pair and merges into its mapped
+# destination entry; two distinct unindexed cwd values (plus
+# proj/api-service, same encoded name) are ambiguous and refused before
+# any write.
+test_extra_dirs_fix_cwd_only_nested_pair() {
+    local kind w="$TEST_DIR/work" src nested stale dest target nested_enc target_enc output
+    src="$w/proj"
+    nested="$w/proj/api/service"
+    stale="$w/proj/api-service"
+    dest="$w/dest"
+    target="$w/dest/api/service"
+    nested_enc=$(encode_path "$nested")
+    target_enc=$(encode_path "$target")
+    for kind in single ambiguous; do
+        reset_extra_dirs_fixture
+        mkdir -p "$nested" "$MOCK_CLAUDE_DIR/debug/$nested_enc" "$MOCK_CLAUDE_DIR/debug/$target_enc"
+        index_project "$src"
+        add_session "$nested_enc" "$nested" "$CTX_A.jsonl"
+        if [[ "$kind" == ambiguous ]]; then
+            printf '{"type":"session","cwd":"%s"}\n' "$(json_esc "$stale")" \
+                >> "$MOCK_CLAUDE_DIR/projects/$nested_enc/$CTX_A.jsonl"
+        fi
+        echo incoming > "$MOCK_CLAUDE_DIR/debug/$nested_enc/own"
+        echo earlier > "$MOCK_CLAUDE_DIR/debug/$target_enc/earlier"
+        mv "$src" "$dest"
+        if [[ "$kind" == single ]]; then
+            "$SCRIPT" --fix --from "$src" --to "$dest" -f || return 1
+            assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$target_enc" | tr '\n' ' ')" "earlier own " \
+                "A single cwd-only pair should merge into its mapped destination entry" || return 1
+            assert_not_exists "$MOCK_CLAUDE_DIR/debug/$nested_enc" "The nested entry should be migrated" || return 1
+        else
+            assert_refused_before_writes "fix must refuse an ambiguous cwd-only nested pair" \
+                "$SCRIPT" --fix --from "$src" --to "$dest" -f || return 1
+            output=$("$SCRIPT" --fix --from "$src" --to "$dest" -f 2>&1) || true
+            assert_output_has "$output" "Cannot attribute legacy context entry" \
+                "The refusal should say the pair cannot be attributed" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$nested_enc/own")" incoming "The source entry must stay" || return 1
+            assert_eq "$(ls "$MOCK_CLAUDE_DIR/debug/$target_enc")" earlier "The destination entry must stay" || return 1
+        fi
+    done
+}
+
+# QA v4: a directory "<id>.jsonl copy/" beside a regular transcript is
+# another member, not a record of the transcript: a native pack and unpack
+# must still restore the session's context
+test_context_pack_unpack_transcript_name_sibling_dir() {
+    setup_context_project
+    local archive="$TEST_DIR/ctx.claudepack" new="$TEST_DIR/work/restored" output
+    mkdir "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_A.jsonl copy"
+    echo notes > "$MOCK_CLAUDE_DIR/projects/$CTX_ENC/$CTX_A.jsonl copy/notes"
+    "$SCRIPT" --pack "$CTX_PROJ" "$archive" -f > /dev/null 2>&1 || return 1
+    assert_output_has "$(list_archive "$archive")" "sessions/$CTX_A.jsonl copy/notes" \
+        "Fixture: the archive should hold the sibling directory" || return 1
+    rm "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "2 item(s) to restore" "Preview should count both logs" || return 1
+    assert_output_lacks "$output" "unexpected archive entry" "Preview must not call a log unexpected" || return 1
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Restored 2 session-linked context item(s)" "Unpack should restore both logs" || return 1
+    assert_output_lacks "$output" "unexpected archive entry" "Unpack must not call a log unexpected" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" "a debug" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_B.txt" 2>/dev/null)" "b debug" || return 1
+}
+
+# QA v4: neither a symlink "<id>.jsonl backup" nor a directory
+# "<id>.jsonl copy/" beside the regular transcript suppresses its context
+test_context_unpack_transcript_name_siblings() {
+    local variant stage old="$TEST_DIR/work/orig" new archive verbose output
+    for variant in symlink directory; do
+        rm -rf "$TEST_DIR/sibpack" "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/projects"
+        mkdir -p "$MOCK_CLAUDE_DIR/projects"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        stage="$TEST_DIR/sibpack"
+        new="$TEST_DIR/work/restored"
+        archive="$TEST_DIR/sib.claudepack"
+        rm -f "$archive"
+        stage_minimal_archive "$stage" "$old"
+        mkdir -p "$stage/session-context/debug"
+        echo archived > "$stage/session-context/debug/$CTX_A.txt"
+        if [[ "$variant" == symlink ]]; then
+            if ! ln -s ../project/README.md "$stage/sessions/$CTX_A.jsonl backup" 2>/dev/null || \
+                [[ ! -L "$stage/sessions/$CTX_A.jsonl backup" ]]; then
+                log_skip "Symlinks are unavailable, skipping"
+                return 0
+            fi
+        else
+            mkdir "$stage/sessions/$CTX_A.jsonl copy"
+            echo notes > "$stage/sessions/$CTX_A.jsonl copy/notes"
+        fi
+        write_archive "$stage" "$archive" "$old"
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf sib.claudepack)
+        if [[ "$variant" == symlink ]] && ! grep -q "^l.* sessions/$CTX_A\.jsonl backup -> " <<< "$verbose"; then
+            echo "  Assertion failed: fixture must hold the symlink sessions/$CTX_A.jsonl backup"
+            return 1
+        fi
+        if [[ "$variant" == directory ]] && ! grep -q "^d.* sessions/$CTX_A\.jsonl copy/\$" <<< "$verbose"; then
+            echo "  Assertion failed: fixture must hold the directory sessions/$CTX_A.jsonl copy/"
+            return 1
+        fi
+
+        output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$variant] Preview should count the log" || return 1
+        assert_output_lacks "$output" "unexpected archive entry" "[$variant] Preview must not call the log unexpected" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$variant] Unpack should restore the log" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" archived \
+            "[$variant] The restored log should hold the archived bytes" || return 1
+    done
+}
+
+# Run tar mode $2 on archive $3 with the members $4... recorded under the
+# owner name $1 (GNU tar --owner, bsdtar --uname)
+tar_as_owner() {
+    local owner="$1" mode="$2" archive="$3"
+    shift 3
+    if [[ "$(tar --version 2>/dev/null)" == *"GNU tar"* ]]; then
+        tar "$mode" "$archive" --owner="$owner:4242" "$@"
+    else
+        tar "$mode" "$archive" --uname "$owner" "$@"
+    fi
+}
+
+# QA v4: the owner name of a record may hold a space ("QA User"). A
+# duplicate hard link record sessions/<id>.jsonl with that owner after the
+# regular transcript must exclude the session like any duplicate; a regular
+# transcript with that owner is a transcript.
+test_context_unpack_spaced_owner_records() {
+    local kind stage old="$TEST_DIR/work/orig" new archive tarball verbose preview output w
+    w="unexpected archive entry: session-context/debug/$CTX_A.txt"
+    for kind in duplicate regular; do
+        rm -rf "$TEST_DIR/ownpack" "$TEST_DIR/work" "$MOCK_CLAUDE_DIR/debug" "$MOCK_CLAUDE_DIR/projects"
+        mkdir -p "$MOCK_CLAUDE_DIR/projects"
+        : > "$MOCK_CLAUDE_DIR/history.jsonl"
+        stage="$TEST_DIR/ownpack"
+        new="$TEST_DIR/work/restored"
+        archive="$TEST_DIR/own.claudepack"
+        tarball="$TEST_DIR/own.tar"
+        rm -f "$archive" "$tarball"
+        stage_minimal_archive "$stage" "$old"
+        echo '{}' > "$stage/project/marker"
+        mkdir -p "$stage/session-context/debug"
+        echo archived > "$stage/session-context/debug/$CTX_A.txt"
+        write_archive "$stage" "$archive" "$old"
+        if [[ "$kind" == duplicate ]]; then
+            gzip -dc "$archive" > "$tarball"
+            rm "$stage/sessions/$CTX_A.jsonl"
+            if ! ln "$stage/project/marker" "$stage/sessions/$CTX_A.jsonl" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            (cd "$stage" && tar_as_owner "QA User" -rf ../own.tar project/marker "sessions/$CTX_A.jsonl") || return 1
+        else
+            (cd "$stage" && tar_as_owner "QA User" -cf ../own.tar manifest.json project sessions \
+                history-entries.jsonl session-context) || return 1
+        fi
+        gzip -c "$tarball" > "$archive"
+        rm "$tarball"
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf own.claudepack)
+        if [[ "$kind" == duplicate ]]; then
+            if ! grep -q "^h.*QA User.* sessions/$CTX_A\.jsonl link to project/marker\$" <<< "$verbose"; then
+                log_skip "tar did not store a hard link record with the spaced owner, skipping"
+                return 0
+            fi
+            assert_eq "$(grep -c "^-.* sessions/$CTX_A\.jsonl\$" <<< "$verbose")" 1 \
+                "Fixture: the regular transcript must precede the hard link" || return 1
+        elif ! grep -q "^-.*QA User.* sessions/$CTX_A\.jsonl\$" <<< "$verbose"; then
+            echo "  Assertion failed: fixture must hold a regular transcript owned by 'QA User'"
+            return 1
+        fi
+
+        preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        if [[ "$kind" == duplicate ]]; then
+            assert_output_lacks "$preview" "to restore" "Preview must not count context of a duplicate hard link" || return 1
+            assert_output_has "$preview" "$w" "Preview should call the log unexpected" || return 1
+            assert_eq "$(grep -cF -- "$w" <<< "$output")" "2" \
+                "Unpack should warn in its preview and its restore" || return 1
+            assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+                "Unpack should restore what the preview announced" || return 1
+            assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+                "The log of a hard-linked duplicate must not be restored" || return 1
+        else
+            assert_output_has "$preview" "1 item(s) to restore" "Preview should count the log" || return 1
+            assert_output_lacks "$preview" "unexpected archive entry" "Preview must not call the log unexpected" || return 1
+            assert_output_has "$output" "Restored 1 session-linked context item(s)" "Unpack should restore the log" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" archived \
+                "The restored log should hold the archived bytes" || return 1
+        fi
+    done
+}
+
+# The case-sensitivity check of a destination directory writes nothing: it
+# looks up an existing entry (or the directory's own name) with its ASCII
+# case toggled, from the nearest existing directory
+test_dir_is_case_insensitive_read_only() {
+    local d="$TEST_DIR/ci" expect=1 path status before
+    if fs_is_case_insensitive; then
+        expect=0
+    fi
+    mkdir -p "$d/empty" "$d/full" "$d/digits"
+    echo x > "$d/full/Data.txt"
+    echo x > "$d/digits/123"
+    before=$(snapshot_tree "$TEST_DIR")
+    for path in "$d/full" "$d/empty" "$d/empty/missing/deeper" "$d/digits"; do
+        status=0
+        clamp_helper dir_is_case_insensitive "$path" || status=$?
+        assert_eq "$status" "$expect" "Case-insensitivity of $path" || return 1
+    done
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" "The read-only check must not write" || return 1
+    status=0
+    clamp_helper dir_is_case_insensitive "$d/empty" probe || status=$?
+    assert_eq "$status" "$expect" "The probe should agree with the read-only check" || return 1
+    assert_eq "$(ls -A "$d/empty")" "" "The probe should remove its marker" || return 1
+}
+
+# QA v5 fixtures: empty the mock Claude dir, the work tree and the staging
+# area between the cases of one test
+reset_unpack_fixture() {
+    rm -rf "$TEST_DIR/work" "$TEST_DIR/stage" "$TEST_DIR/fixture.tar" "$TEST_DIR/fixture.claudepack"
+    rm -rf "${MOCK_CLAUDE_DIR:?}"/*
+    mkdir -p "$MOCK_CLAUDE_DIR/projects"
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+}
+
+# Run tar mode $1 ($2... are its arguments) inside the staging area on
+# $TEST_DIR/fixture.tar
+stage_tar() {
+    local mode="$1"
+    shift
+    (cd "$TEST_DIR/stage" && tar "$mode" ../fixture.tar "$@")
+}
+
+# Compress $TEST_DIR/fixture.tar into $TEST_DIR/fixture.claudepack
+finish_fixture_archive() {
+    gzip -c "$TEST_DIR/fixture.tar" > "$TEST_DIR/fixture.claudepack" || return 1
+    rm "$TEST_DIR/fixture.tar"
+}
+
+# Assert that unpacking archive $1 to $2 (whose parents are missing) is
+# refused, as a dry run and for real, both with --parents, because of the
+# case collision $3, and that nothing at all changed
+assert_case_collision_refused() {
+    local archive="$1" new="$2" pair="$3" before mode output status
+    before=$(snapshot_tree "$TEST_DIR")
+    for mode in --dry-run -f; do
+        status=0
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+        if [[ "$status" -ne 1 ]]; then
+            printf '%s\n' "$output"
+            echo "  Assertion failed: [$mode] unpack of a case-colliding archive should exit 1, got $status"
+            return 1
+        fi
+        assert_output_has "$output" "collide on a case-insensitive filesystem: $pair" \
+            "[$mode] The refusal should name both colliding paths" || return 1
+        assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+            "[$mode] The refusal should say nothing changed" || return 1
+        assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+            "[$mode] A refused unpack must not change anything" || return 1
+        assert_not_exists "$TEST_DIR/work/deep" "[$mode] --parents must not create parents on refusal" || return 1
+    done
+}
+
+# QA v5 P2-1: a pack from a case-sensitive filesystem may hold transcripts
+# whose IDs differ only in case. A case-insensitive filesystem cannot hold
+# both, so the unpack is refused before any write; a case-sensitive one
+# restores both sessions and their context.
+test_context_unpack_case_distinct_transcripts() {
+    local variant old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" up
+    local archive="$TEST_DIR/fixture.claudepack" listing verbose output new_enc pair
+    up=$(printf '%s\n' "$CTX_A" | tr 'a-z' 'A-Z')
+    new_enc=$(encode_path "$new")
+    for variant in regular hardlink; do
+        reset_unpack_fixture
+        stage_minimal_archive "$TEST_DIR/stage" "$old"
+        printf '{"lower":true}\n' > "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+        echo '{}' > "$TEST_DIR/stage/project/marker"
+        mkdir -p "$TEST_DIR/stage/session-context/debug" "$TEST_DIR/stage/session-context/todos"
+        echo lower > "$TEST_DIR/stage/session-context/debug/$CTX_A.txt"
+        write_manifest "$TEST_DIR/stage" "$old"
+        if [[ "$variant" == regular ]]; then
+            echo upper > "$TEST_DIR/stage/session-context/todos/$up.json"
+            stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+            # Built in two steps so a case-insensitive filesystem can stage it
+            rm "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+            printf '{"upper":true}\n' > "$TEST_DIR/stage/sessions/$up.jsonl"
+            stage_tar -rf "sessions/$up.jsonl" || return 1
+            pair="sessions/$CTX_A.jsonl and sessions/$up.jsonl"
+        else
+            stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+            rm "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+            if ! ln "$TEST_DIR/stage/project/marker" "$TEST_DIR/stage/sessions/$CTX_A.JSONL" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            stage_tar -rf project/marker "sessions/$CTX_A.JSONL" || return 1
+            pair="sessions/$CTX_A.jsonl and sessions/$CTX_A.JSONL"
+        fi
+        finish_fixture_archive || return 1
+        listing=$(list_archive "$archive")
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        assert_eq "$(grep -cxF -- "sessions/$CTX_A.jsonl" <<< "$listing")" 1 \
+            "[$variant] Fixture: the archive should hold the lowercase transcript" || return 1
+        if [[ "$variant" == regular ]]; then
+            assert_eq "$(grep -cxF -- "sessions/$up.jsonl" <<< "$listing")" 1 \
+                "[$variant] Fixture: the archive should hold the uppercase transcript" || return 1
+        elif ! grep -q "^h.* sessions/$CTX_A\.JSONL link to project/marker\$" <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+
+        if fs_is_case_insensitive; then
+            assert_case_collision_refused "$archive" "$new" "$pair" || return 1
+            continue
+        fi
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        if [[ "$variant" == regular ]]; then
+            assert_output_has "$output" "2 item(s) to restore" "[$variant] Preview should count both sessions' context" || return 1
+        else
+            assert_output_has "$output" "1 item(s) to restore" "[$variant] Preview should count the regular transcript's log" || return 1
+        fi
+        assert_output_lacks "$output" "unexpected archive entry" "[$variant] Preview must not call context unexpected" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" lower \
+            "[$variant] The lowercase session's log should hold its archived bytes" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' \
+            "[$variant] The lowercase transcript should be restored" || return 1
+        if [[ "$variant" == regular ]]; then
+            assert_output_has "$output" "Restored 2 session-linked context item(s)" "[$variant] Unpack should restore both" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/todos/$up.json" 2>/dev/null)" upper \
+                "[$variant] The uppercase session's todo should hold its archived bytes" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$up.jsonl" 2>/dev/null)" '{"upper":true}' \
+                "[$variant] The uppercase transcript should be restored" || return 1
+        else
+            assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$variant] Unpack should restore the log" || return 1
+        fi
+    done
+}
+
+# QA v5 P2-2: a hard link "Sessions/<id>.jsonl" differs from the regular
+# "sessions/<id>.jsonl" only in the case of its directory. On a
+# case-insensitive filesystem the two are one file, so the unpack is
+# refused before any write, in either record order; a case-sensitive one
+# keeps the regular transcript and restores its context.
+test_context_unpack_case_changed_sessions_hardlink() {
+    local order old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" verbose output pair
+    for order in regular-first link-first; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        echo '{}' > "$st/project/marker"
+        mkdir -p "$st/session-context/debug"
+        echo archived > "$st/session-context/debug/$CTX_A.txt"
+        write_manifest "$st" "$old"
+        if [[ "$order" == regular-first ]]; then
+            printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+            stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+            rm -rf "$st/sessions"
+            mkdir "$st/Sessions"
+            if ! ln "$st/project/marker" "$st/Sessions/$CTX_A.jsonl" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            stage_tar -rf project/marker "Sessions/$CTX_A.jsonl" || return 1
+            pair="sessions and Sessions"
+        else
+            rm -rf "$st/sessions"
+            mkdir "$st/Sessions"
+            if ! ln "$st/project/marker" "$st/Sessions/$CTX_A.jsonl" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            stage_tar -cf manifest.json project Sessions || return 1
+            rm -rf "$st/Sessions"
+            mkdir "$st/sessions"
+            printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+            stage_tar -rf sessions history-entries.jsonl session-context || return 1
+            pair="sessions and Sessions"
+        fi
+        finish_fixture_archive || return 1
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        if ! grep -q "^h.* Sessions/$CTX_A\.jsonl link to project/marker\$" <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+        assert_eq "$(grep -c "^-.* sessions/$CTX_A\.jsonl\$" <<< "$verbose")" 1 \
+            "[$order] Fixture: the archive should hold the regular transcript" || return 1
+
+        if fs_is_case_insensitive; then
+            assert_case_collision_refused "$archive" "$new" "$pair" || return 1
+            continue
+        fi
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$order] Preview should count the log" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$order] Unpack should restore the log" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" archived \
+            "[$order] The restored log should hold the archived bytes" || return 1
+    done
+}
+
+# QA v5 P2-3: a hard link record inside session-context/ or extra-dirs/ is
+# refused by the preview and the restore alike, wherever it sits
+test_context_unpack_hardlinked_context_entry() {
+    local variant old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" rel key gone verbose preview output w new_enc
+    new_enc=$(encode_path "$new")
+    for variant in debug file-history extra-dirs; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        echo '{}' > "$st/project/marker"
+        case "$variant" in
+            debug)
+                rel="session-context/debug/$CTX_A.txt"
+                key="$rel"
+                gone="$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+                ;;
+            file-history)
+                mkdir -p "$st/session-context/file-history/$CTX_A"
+                echo ok > "$st/session-context/file-history/$CTX_A/ok@v1"
+                rel="session-context/file-history/$CTX_A/sub"
+                key="session-context/file-history/$CTX_A"
+                gone="$MOCK_CLAUDE_DIR/file-history/$CTX_A"
+                ;;
+            extra-dirs)
+                rel="extra-dirs/debug/$(encode_path "$old")"
+                key="$rel"
+                gone="$MOCK_CLAUDE_DIR/debug/$new_enc"
+                ;;
+        esac
+        mkdir -p "$(dirname "$st/$rel")"
+        if ! ln "$st/project/marker" "$st/$rel" 2>/dev/null; then
+            log_skip "Hard links are unavailable, skipping"
+            return 0
+        fi
+        write_archive "$st" "$archive" "$old"
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        if ! grep -q "^h.* $rel link to project/marker\$" <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+
+        w="Not restoring archive entry that is or contains a link or special file: $key"
+        preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+        assert_output_has "$preview" "$w" "[$variant] Preview should refuse the hard link" || return 1
+        assert_output_lacks "$preview" "to restore" "[$variant] Preview must not count a hard-linked entry" || return 1
+        assert_output_lacks "$preview" "Legacy Per-Project Directories" "[$variant] Preview must not list a hard-linked legacy entry" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(grep -cF -- "$w" <<< "$output")" "2" \
+            "[$variant] Unpack should refuse the hard link in its preview and its restore" || return 1
+        assert_output_has "$output" "Restored 0 session-linked context item(s) and 0 legacy context entr(ies)" \
+            "[$variant] Unpack should restore what the preview announced" || return 1
+        assert_not_exists "$gone" "[$variant] A hard-linked entry must not be restored" || return 1
+    done
+}
+
+# QA v5 APFS hardening: capitalized context roots without a lowercase twin
+# (e.g. Session-Context/debug/<id>.txt) must be refused on case-insensitive
+# filesystems, and case-variant legacy entry names in extra-dirs/ must be
+# ignored by exact basename match on both platforms.
+test_context_unpack_case_variant_context_hardlink() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" old_enc upper_enc new_enc verbose output
+    old_enc=$(encode_path "$old")
+    upper_enc=$(printf '%s\n' "$old_enc" | tr 'a-z' 'A-Z')
+    new_enc=$(encode_path "$new")
+
+    # Case 1: Session-Context/debug/<A>.txt hard link with no lowercase session-context/
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo '{}' > "$st/project/marker"
+    mkdir -p "$st/Session-Context/debug"
+    if ! ln "$st/project/marker" "$st/Session-Context/debug/$CTX_A.txt" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    write_manifest "$st" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl Session-Context || return 1
+    finish_fixture_archive || return 1
+    verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+    if ! grep -q "^h.* Session-Context/debug/$CTX_A\.txt link to project/marker\$" <<< "$verbose"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+    if fs_is_case_insensitive; then
+        assert_case_collision_refused "$archive" "$new" "session-context and Session-Context" || return 1
+    else
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+            "[Session-Context] Hard-linked log must not be restored" || return 1
+    fi
+
+    # Case 2: extra-dirs/debug/<UPPER_ENCODED> hard link when manifest has lowercase encoded_path
+    if [[ "$upper_enc" == "$old_enc" ]]; then
+        return 0
+    fi
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo '{}' > "$st/project/marker"
+    mkdir -p "$st/extra-dirs/debug"
+    if ! ln "$st/project/marker" "$st/extra-dirs/debug/$upper_enc" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    write_manifest "$st" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl extra-dirs || return 1
+    finish_fixture_archive || return 1
+    verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+    if ! grep -q "^h.* extra-dirs/debug/$upper_enc link to project/marker\$" <<< "$verbose"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+    output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "Legacy Per-Project Directories" \
+        "[extra-dirs upper] Preview must ignore case-variant legacy entry" || return 1
+    output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Restored 0 session-linked context item(s) and 0 legacy context entr(ies)" \
+        "[extra-dirs upper] Unpack must not restore case-variant legacy entry" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$new_enc" \
+        "[extra-dirs upper] Case-variant legacy hard link must not be restored" || return 1
+}
+
+# QA v5 P2-3: GNU tar does not match "./session-context/..." members with
+# the selector "session-context". Preview and restore read the same fully
+# extracted archive, so both count and restore such an entry.
+test_context_unpack_dot_prefixed_context() {
+    local layout old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" output
+    for layout in member subtree; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        mkdir -p "$st/session-context/debug"
+        echo archived > "$st/session-context/debug/$CTX_A.txt"
+        write_manifest "$st" "$old"
+        if [[ "$layout" == member ]]; then
+            stage_tar -cf manifest.json project sessions history-entries.jsonl || return 1
+            stage_tar -rf "./session-context/debug/$CTX_A.txt" || return 1
+        else
+            stage_tar -cf manifest.json project sessions history-entries.jsonl ./session-context || return 1
+        fi
+        finish_fixture_archive || return 1
+        assert_eq "$(list_archive "$archive" | grep -cxF -- "./session-context/debug/$CTX_A.txt")" 1 \
+            "[$layout] Fixture: the log member should start with ./" || return 1
+
+        output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$layout] Preview should count the log" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$layout] Unpack's preview should count the log" || return 1
+        assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$layout] Unpack should restore the log" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" archived \
+            "[$layout] The restored log should hold the archived bytes" || return 1
+    done
+}
+
+# QA v6 P2-1: validate, preview, confirmation and execute must all bind to
+# one immutable snapshot (swapping the archive path after preview cannot mix
+# preview bytes with another archive's link metadata), and --force must refuse
+# an archive located inside a directory it would delete.
+test_context_unpack_immutable_snapshot_and_archive_in_dest() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/archive.claudepack" a2="$TEST_DIR/other.claudepack"
+    local in_fifo="$TEST_DIR/in.fifo" out_fifo="$TEST_DIR/out.fifo"
+    local pid swapped line output status before
+
+    # Sub-case A: swap regular-context archive over hard-linked archive at preview
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo marker > "$st/project/marker"
+    mkdir -p "$st/session-context/debug"
+    if ! ln "$st/project/marker" "$st/session-context/debug/$CTX_A.txt" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    write_archive "$st" "$archive" "$old"
+    if ! (cd "$TEST_DIR" && LC_ALL=C tar -tvzf archive.claudepack) | grep -q "^h.* session-context/debug/$CTX_A\.txt link to project/marker\$"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+    rm -f "$st/session-context/debug/$CTX_A.txt"
+    echo low > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$a2" "$old"
+
+    mkfifo "$in_fifo" "$out_fifo" || return 1
+    exec 3<>"$in_fifo"
+    "$SCRIPT" --unpack "$archive" "$new" < "$in_fifo" > "$out_fifo" 2>&1 &
+    pid=$!
+    swapped=false
+    output=""
+    status=0
+    while IFS= read -r line; do
+        output="${output}${line}"$'\n'
+        if [[ "$swapped" == false && "$line" == *"Backup will be created at:"* ]]; then
+            mv -f "$a2" "$archive" || { kill "$pid" 2>/dev/null || true; exec 3>&-; return 1; }
+            swapped=true
+            printf 'y\n' >&3
+        fi
+    done < "$out_fifo"
+    exec 3>&-
+    wait "$pid" || status=$?
+    rm -f "$in_fifo" "$out_fifo"
+    assert_eq "$swapped" true "[swap] Preview should reach the backup line before confirmation" || return 1
+    assert_eq "$status" 0 "[swap] Unpack should complete using its snapshot" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Not restoring archive entry that is or contains a link or special file: session-context/debug/$CTX_A.txt" \
+        "[swap] Preview and execute should both refuse the hard link from the snapshot" || return 1
+    assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+        "[swap] Execute must not restore context from the swapped archive listing" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+        "[swap] Refused hard link bytes must never be written" || return 1
+
+    # Sub-case B: archive living inside destination removed by --force
+    reset_unpack_fixture
+    mkdir -p "$TEST_DIR/work/new"
+    echo keep > "$TEST_DIR/work/new/keep.txt"
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/session-context/debug"
+    echo low > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$TEST_DIR/work/new/archive.claudepack" "$old"
+    before=$(snapshot_tree "$TEST_DIR")
+    status=0
+    output=$("$SCRIPT" --unpack "$TEST_DIR/work/new/archive.claudepack" "$TEST_DIR/work/new" -f 2>&1) || status=$?
+    if [[ "$status" -ne 1 ]]; then
+        printf '%s\n' "$output"
+        echo "  Assertion failed: [in-dest] --force unpack of archive inside destination should exit 1, got $status"
+        return 1
+    fi
+    assert_output_has "$output" "--force" "[in-dest] Refusal should explain the --force conflict" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+        "[in-dest] Refused unpack must leave destination and archive intact" || return 1
+}
+
+# QA v6 P2-2: APFS folds U+017F (LATIN SMALL LETTER LONG S) onto ASCII "s".
+# Hard links under "ſession-context/", "session-context/taſks/" or
+# "ſessions/" must never claim context on APFS, and must not corrupt the
+# lowercase regular transcript.
+test_context_unpack_unicode_long_s_aliases() {
+    local long_s old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" variant output before status verbose new_enc
+    long_s=$(printf '\305\277')
+    new_enc=$(encode_path "$new")
+
+    for variant in root-ctx sub-tasks dup-sessions; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        echo marker > "$st/project/marker"
+        write_manifest "$st" "$old"
+        case "$variant" in
+            root-ctx)
+                mkdir -p "$st/${long_s}ession-context/debug"
+                if ! ln "$st/project/marker" "$st/${long_s}ession-context/debug/$CTX_A.txt" 2>/dev/null; then
+                    log_skip "Hard links are unavailable, skipping"
+                    return 0
+                fi
+                stage_tar -cf manifest.json project sessions history-entries.jsonl "${long_s}ession-context" || return 1
+                ;;
+            sub-tasks)
+                mkdir -p "$st/session-context/ta${long_s}ks/$CTX_A"
+                if ! ln "$st/project/marker" "$st/session-context/ta${long_s}ks/$CTX_A/sub" 2>/dev/null; then
+                    log_skip "Hard links are unavailable, skipping"
+                    return 0
+                fi
+                stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+                ;;
+            dup-sessions)
+                mkdir -p "$st/session-context/debug"
+                echo low > "$st/session-context/debug/$CTX_A.txt"
+                stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+                rm -rf "$st/sessions"
+                mkdir "$st/${long_s}essions"
+                if ! ln "$st/project/marker" "$st/${long_s}essions/$CTX_A.jsonl" 2>/dev/null; then
+                    log_skip "Hard links are unavailable, skipping"
+                    return 0
+                fi
+                stage_tar -rf project/marker "${long_s}essions/$CTX_A.jsonl" || return 1
+                ;;
+        esac
+        finish_fixture_archive || return 1
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        if ! grep -q '^h.* link to project/marker$' <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+
+        if [[ "$variant" == dup-sessions ]]; then
+            if fs_is_case_insensitive; then
+                before=$(snapshot_tree "$TEST_DIR")
+                for mode in --dry-run -f; do
+                    status=0
+                    output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+                    if [[ "$status" -ne 1 ]]; then
+                        printf '%s\n' "$output"
+                        echo "  Assertion failed: [$variant $mode] expected exit 1 on case-insensitive FS, got $status"
+                        return 1
+                    fi
+                    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                        "[$variant $mode] Refused unpack must not change anything" || return 1
+                    assert_not_exists "$TEST_DIR/work/deep" \
+                        "[$variant $mode] --parents must not create parents on refusal" || return 1
+                done
+            else
+                output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' \
+                    "[$variant] Linux must keep the lowercase regular transcript" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low \
+                    "[$variant] Linux must restore the lowercase session debug log" || return 1
+            fi
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+            assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+                "[$variant] Aliased hard-linked debug entry must not be restored" || return 1
+            assert_not_exists "$MOCK_CLAUDE_DIR/tasks/$CTX_A" \
+                "[$variant] Aliased hard-linked tasks entry must not be restored" || return 1
+        fi
+    done
+}
+
+# QA v6 P2-3: NFC (U+00E9) and NFD (e + U+0301) filenames inside valid
+# session context are distinct on Linux but collapse onto one entry on APFS.
+test_context_unpack_unicode_nfc_nfd_collision() {
+    local nfc nfd old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" output before status mode
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/session-context/file-history/$CTX_A"
+    echo one > "$st/session-context/file-history/$CTX_A/$nfc"
+    write_manifest "$st" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+    rm -f "$st/session-context/file-history/$CTX_A/$nfc"
+    echo two > "$st/session-context/file-history/$CTX_A/$nfd"
+    stage_tar -rf "session-context/file-history/$CTX_A/$nfd" || return 1
+    finish_fixture_archive || return 1
+
+    if fs_is_case_insensitive; then
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [nfc/nfd $mode] expected exit 1 on APFS, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                "[nfc/nfd $mode] Refusal should report nothing changed" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[nfc/nfd $mode] Refused unpack must leave everything intact" || return 1
+            assert_not_exists "$TEST_DIR/work/deep" \
+                "[nfc/nfd $mode] --parents must not create parents on refusal" || return 1
+        done
+    else
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[nfc/nfd] Preview should count the context directory" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc" 2>/dev/null)" one \
+            "[nfc/nfd] Linux should restore the NFC file intact" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd" 2>/dev/null)" two \
+            "[nfc/nfd] Linux should restore the NFD file intact" || return 1
+    fi
+}
+
+# QA v6 P3: on a case-sensitive filesystem, two hard-linked entries named
+# "a" and "A" satisfy -ef, so dir_is_case_insensitive must skip them when
+# both spellings exist in readdir instead of falsely triggering refusal.
+test_dir_is_case_insensitive_ignores_hardlinks() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" up
+    local archive="$TEST_DIR/fixture.claudepack" status=0 output new_enc
+    if fs_is_case_insensitive; then
+        log_skip "Requires a case-sensitive filesystem"
+        return 0
+    fi
+    reset_unpack_fixture
+    printf 'data\n' > "$MOCK_CLAUDE_DIR/projects/a"
+    ln "$MOCK_CLAUDE_DIR/projects/a" "$MOCK_CLAUDE_DIR/projects/A" || return 1
+    clamp_helper dir_is_case_insensitive "$MOCK_CLAUDE_DIR/projects" || status=$?
+    assert_eq "$status" 1 "Hard-linked a/A pair must not be misread as case-insensitive" || return 1
+
+    up=$(printf '%s\n' "$CTX_A" | tr 'a-z' 'A-Z')
+    new_enc=$(encode_path "$new")
+    stage_minimal_archive "$TEST_DIR/stage" "$old"
+    printf '{"lower":true}\n' > "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+    write_manifest "$TEST_DIR/stage" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl || return 1
+    rm "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+    printf '{"upper":true}\n' > "$TEST_DIR/stage/sessions/$up.jsonl"
+    stage_tar -rf "sessions/$up.jsonl" || return 1
+    finish_fixture_archive || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' \
+        "Both transcripts should restore despite hard-linked projects/a and projects/A" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$up.jsonl" 2>/dev/null)" '{"upper":true}' \
+        "Both transcripts should restore despite hard-linked projects/a and projects/A" || return 1
+}
+
+# QA v7 P2-1: --force must refuse an archive located inside a destination or
+# replaced session folder even when reached through a file or directory symlink.
+test_context_unpack_force_symlink_archive_guard() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local new_enc variant real_arc link_input before status output
+    new_enc=$(encode_path "$new")
+    for variant in file-symlink dir-symlink session-dir-symlink; do
+        rm -rf "$TEST_DIR/input.claudepack" "$TEST_DIR/input-dir"
+        reset_unpack_fixture
+        mkdir -p "$new/sub" "$MOCK_CLAUDE_DIR/projects/$new_enc/sub"
+        echo keep-dest > "$new/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        mkdir -p "$st/session-context/debug"
+        echo low > "$st/session-context/debug/$CTX_A.txt"
+        case "$variant" in
+            file-symlink)
+                real_arc="$new/sub/archive.claudepack"
+                write_archive "$st" "$real_arc" "$old"
+                link_input="$TEST_DIR/input.claudepack"
+                make_test_symlink "$real_arc" "$link_input" || return $?
+                ;;
+            dir-symlink)
+                real_arc="$new/sub/archive.claudepack"
+                write_archive "$st" "$real_arc" "$old"
+                make_test_symlink "$new/sub" "$TEST_DIR/input-dir" || return $?
+                link_input="$TEST_DIR/input-dir/archive.claudepack"
+                ;;
+            session-dir-symlink)
+                real_arc="$MOCK_CLAUDE_DIR/projects/$new_enc/sub/archive.claudepack"
+                write_archive "$st" "$real_arc" "$old"
+                make_test_symlink "$MOCK_CLAUDE_DIR/projects/$new_enc/sub" "$TEST_DIR/input-dir" || return $?
+                link_input="$TEST_DIR/input-dir/archive.claudepack"
+                ;;
+        esac
+        before=$(snapshot_tree "$TEST_DIR")
+        status=0
+        output=$("$SCRIPT" --unpack "$link_input" "$new" -f 2>&1) || status=$?
+        if [[ "$status" -ne 1 ]]; then
+            printf '%s\n' "$output"
+            echo "  Assertion failed: [$variant] expected exit 1, got $status"
+            return 1
+        fi
+        assert_output_has "$output" "--force" "[$variant] Refusal should mention --force" || return 1
+        assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+            "[$variant] Refused unpack must keep archive, symlink and sentinels intact" || return 1
+    done
+}
+
+# QA v7 P2-2: PAX NFC/NFD collisions inside nested sessions/ paths and
+# context directory prefixes (both with and without explicit dir records)
+# must be refused before writes on APFS, while Linux restores all entries.
+test_context_unpack_pax_nested_sessions_and_dir_prefix_collisions() {
+    local nfc nfd old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" variant output before status mode new_enc
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+    new_enc=$(encode_path "$new")
+
+    for variant in nested-sessions explicit-dirs leaf-only-prefixes; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        write_manifest "$st" "$old"
+        case "$variant" in
+            nested-sessions)
+                mkdir -p "$st/sessions/$CTX_A/subagents"
+                printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-$nfc.jsonl"
+                (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl) || return 1
+                rm -f "$st/sessions/$CTX_A/subagents/agent-$nfc.jsonl"
+                printf '{"two":2}\n' > "$st/sessions/$CTX_A/subagents/agent-$nfd.jsonl"
+                (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-$nfd.jsonl") || return 1
+                ;;
+            explicit-dirs)
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfc"
+                echo one > "$st/session-context/file-history/$CTX_A/$nfc/a"
+                (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl session-context) || return 1
+                rm -rf "$st/session-context/file-history/$CTX_A/$nfc"
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfd"
+                echo two > "$st/session-context/file-history/$CTX_A/$nfd/b"
+                (cd "$st" && tar --format=pax -rf ../fixture.tar "session-context/file-history/$CTX_A/$nfd") || return 1
+                ;;
+            leaf-only-prefixes)
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfc"
+                echo one > "$st/session-context/file-history/$CTX_A/$nfc/a"
+                (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl "session-context/file-history/$CTX_A/$nfc/a") || return 1
+                rm -rf "$st/session-context/file-history/$CTX_A/$nfc"
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfd"
+                echo two > "$st/session-context/file-history/$CTX_A/$nfd/b"
+                (cd "$st" && tar --format=pax -rf ../fixture.tar "session-context/file-history/$CTX_A/$nfd/b") || return 1
+                ;;
+        esac
+        finish_fixture_archive || return 1
+
+        if fs_is_case_insensitive; then
+            before=$(snapshot_tree "$TEST_DIR")
+            for mode in --dry-run -f; do
+                status=0
+                output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+                if [[ "$status" -ne 1 ]]; then
+                    printf '%s\n' "$output"
+                    echo "  Assertion failed: [$variant $mode] expected exit 1 on APFS, got $status"
+                    return 1
+                fi
+                assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                    "[$variant $mode] Refusal should report nothing changed" || return 1
+                assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                    "[$variant $mode] Refused unpack must leave everything intact" || return 1
+                assert_not_exists "$TEST_DIR/work/deep" \
+                    "[$variant $mode] --parents must not create parents on refusal" || return 1
+            done
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+            if [[ "$variant" == nested-sessions ]]; then
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-$nfc.jsonl" 2>/dev/null)" '{"one":1}' \
+                    "[$variant] Linux should restore NFC subagent transcript" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-$nfd.jsonl" 2>/dev/null)" '{"two":2}' \
+                    "[$variant] Linux should restore NFD subagent transcript" || return 1
+            else
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
+                    "[$variant] Linux should restore NFC dir file" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
+                    "[$variant] Linux should restore NFD dir file" || return 1
+            fi
+        fi
+    done
+}
+
+# QA v7 P2-3: missing or capitalized Project/ root must fail during snapshot
+# validation before --force removes an existing destination or creates parents.
+test_context_unpack_missing_or_capitalized_project_root() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/dest" missing_new="$TEST_DIR/work/deep/er/new"
+    local st="$TEST_DIR/stage" archive="$TEST_DIR/fixture.claudepack" variant mode before status output
+    for variant in missing capitalized; do
+        reset_unpack_fixture
+        mkdir -p "$new"
+        echo keep > "$new/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        mkdir -p "$st/session-context/debug"
+        echo low > "$st/session-context/debug/$CTX_A.txt"
+        write_manifest "$st" "$old"
+        rm -rf "$st/project"
+        if [[ "$variant" == missing ]]; then
+            stage_tar -cf manifest.json sessions history-entries.jsonl session-context || return 1
+        else
+            mkdir -p "$st/Project"
+            echo marker > "$st/Project/marker"
+            stage_tar -cf manifest.json Project sessions history-entries.jsonl session-context || return 1
+        fi
+        finish_fixture_archive || return 1
+
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$("$SCRIPT" --unpack "$archive" "$new" -f "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [$variant $mode] expected exit 1, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "missing project/ directory" \
+                "[$variant $mode] Refusal should report missing project/ directory" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[$variant $mode] Existing destination must survive intact" || return 1
+        done
+        status=0
+        output=$("$SCRIPT" --unpack "$archive" "$missing_new" -p -f 2>&1) || status=$?
+        assert_eq "$status" 1 "[$variant -p] expected exit 1" || return 1
+        assert_not_exists "$TEST_DIR/work/deep" "[$variant -p] --parents must not create dirs on refusal" || return 1
+    done
+}
+
+# QA v7 P3: an archive with an empty sessions/ directory will not replace the
+# existing session folder under --force, so storing it there must still succeed.
+test_context_unpack_force_empty_sessions_keeps_session_folder_archive() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local new_enc archive sentinel output arc_before sent_before
+    new_enc=$(encode_path "$new")
+    reset_unpack_fixture
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_enc"
+    sentinel="$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+    echo stay > "$sentinel"
+    archive="$MOCK_CLAUDE_DIR/projects/$new_enc/empty.claudepack"
+    stage_minimal_archive "$st" "$old"
+    rm -f "$st/sessions/$CTX_A.jsonl"
+    echo hello > "$st/project/hello.txt"
+    write_archive "$st" "$archive" "$old"
+    arc_before=$(cksum < "$archive")
+    sent_before=$(cat "$sentinel")
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$new/hello.txt" 2>/dev/null)" hello "Project should unpack normally" || return 1
+    assert_eq "$(cksum < "$archive")" "$arc_before" "Archive inside untouched session folder must survive intact" || return 1
+    assert_eq "$(cat "$sentinel" 2>/dev/null)" "$sent_before" "Sentinel inside untouched session folder must survive intact" || return 1
+}
+
+# QA v8 P2-1: two distinct filenames ("escaped<LF>" and literal "escaped\n")
+# must not collapse during raw-name escaping and offset a lost APFS collision.
+test_context_unpack_escaped_newline_pair_does_not_mask_collision() {
+    local long_s old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" output before status mode new_enc
+    long_s=$(printf '\305\277')
+    new_enc=$(encode_path "$new")
+
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo abc > "$st/sessions/"$'escaped\n'
+    echo xyz > "$st/sessions/"'escaped\n'
+    mkdir -p "$st/sessions/$CTX_A/subagents"
+    printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl) || return 1
+    rm -f "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    printf '{"two":2}\n' > "$st/sessions/$CTX_A/subagents/agent-${long_s}.jsonl"
+    (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-${long_s}.jsonl") || return 1
+    finish_fixture_archive || return 1
+
+    if fs_is_case_insensitive; then
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [escaped-nl $mode] expected exit 1 on APFS, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                "[escaped-nl $mode] Refusal should report nothing changed" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[escaped-nl $mode] Refused unpack must leave everything intact" || return 1
+            assert_not_exists "$TEST_DIR/work/deep" \
+                "[escaped-nl $mode] --parents must not create parents on refusal" || return 1
+        done
+    else
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-s.jsonl" 2>/dev/null)" '{"one":1}' \
+            "Linux should restore agent-s.jsonl" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-${long_s}.jsonl" 2>/dev/null)" '{"two":2}' \
+            "Linux should restore agent-long-s.jsonl" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/"$'escaped\n' 2>/dev/null)" abc \
+            "Linux should restore LF-ending filename" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/"'escaped\n' 2>/dev/null)" xyz \
+            "Linux should restore literal backslash-n filename" || return 1
+    fi
+}
+
+# QA v8 P2-2: a PAX size= override with legacy header size 0 and zero-filled
+# payload before colliding members must not stop raw header inspection early.
+test_context_unpack_pax_size_override_does_not_truncate_raw_check() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored"
+    local archive="$TEST_DIR/fixture.claudepack" variant output before status mode new_enc size_len
+    local long_s nfc nfd
+    command -v perl >/dev/null 2>&1 || { log_skip "perl unavailable"; return 0; }
+    long_s=$(printf '\305\277')
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+    new_enc=$(encode_path "$new")
+
+    for variant in nested-sessions leaf-only-prefixes; do
+        reset_unpack_fixture
+        mkdir -p "$TEST_DIR/work"
+        perl -e '
+            use strict;
+            use warnings;
+            binmode(STDOUT);
+            my ($orig, $aid, $variant) = @ARGV;
+            sub hdr {
+                my ($name, $size, $type) = @_;
+                my $h = "\0" x 512;
+                substr($h, 0, length($name)) = $name;
+                substr($h, 100, 8) = sprintf("%07o\0", $type eq "5" ? 0755 : 0644);
+                substr($h, 108, 8) = sprintf("%07o\0", 0);
+                substr($h, 116, 8) = sprintf("%07o\0", 0);
+                substr($h, 124, 12) = sprintf("%011o\0", $size);
+                substr($h, 136, 12) = sprintf("%011o\0", 1700000000);
+                substr($h, 148, 8) = "        ";
+                substr($h, 156, 1) = $type;
+                substr($h, 257, 6) = "ustar\0";
+                substr($h, 263, 2) = "00";
+                my $sum = 0;
+                $sum += ord($_) for split //, $h;
+                substr($h, 148, 8) = sprintf("%06o\0 ", $sum);
+                return $h;
+            }
+            sub emit {
+                my ($name, $data, $type) = @_;
+                $type = "0" unless defined $type;
+                $data = "" unless defined $data;
+                my $pad = (512 - (length($data) % 512)) % 512;
+                print hdr($name, length($data), $type), $data, ("\0" x $pad);
+            }
+            sub emit_pax {
+                my ($hdr_name, $kv, $legacy_size, $data) = @_;
+                my $pax = "";
+                for my $pair (@$kv) {
+                    my $rec = "$pair\n";
+                    my $len = length($rec) + 2;
+                    while (length("$len $rec") != $len) { $len = length("$len $rec"); }
+                    $pax .= "$len $rec";
+                }
+                emit("PaxHeaders.0/item", $pax, "x");
+                my $pad = (512 - (length($data) % 512)) % 512;
+                print hdr($hdr_name, $legacy_size, "0"), $data, ("\0" x $pad);
+            }
+            my $manifest = "{\"version\":\"1.4.2\",\"original_path\":\"$orig\",\"encoded_path\":\"-orig\",\"pack_date\":\"2026\",\"project_name\":\"orig\"}\n";
+            emit("manifest.json", $manifest);
+            emit("project/", "", "5");
+            emit("project/marker", "ok\n");
+            emit_pax("project/size", ["size=800"], 0, ("\0" x 800));
+            emit("history-entries.jsonl", "");
+            emit("sessions/$aid.jsonl", "{\"lower\":true}\n");
+            if ($variant eq "nested-sessions") {
+                emit_pax("sessions/$aid/subagents/agent-s.jsonl", ["path=sessions/$aid/subagents/agent-s.jsonl"], 10, "{\"one\":1}\n");
+                emit_pax("sessions/$aid/subagents/agent-x.jsonl", ["path=sessions/$aid/subagents/agent-\xc5\xbf.jsonl"], 10, "{\"two\":2}\n");
+            } else {
+                emit_pax("session-context/file-history/$aid/n1/a", ["path=session-context/file-history/$aid/\xc3\xa9/a"], 4, "one\n");
+                emit_pax("session-context/file-history/$aid/n2/b", ["path=session-context/file-history/$aid/e\xcc\x81/b"], 4, "two\n");
+            }
+            print "\0" x 1024;
+        ' "$old" "$CTX_A" "$variant" | gzip -c > "$archive" || return 1
+
+        if fs_is_case_insensitive; then
+            before=$(snapshot_tree "$TEST_DIR")
+            for mode in --dry-run -f; do
+                status=0
+                output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+                if [[ "$status" -ne 1 ]]; then
+                    printf '%s\n' "$output"
+                    echo "  Assertion failed: [pax-size $variant $mode] expected exit 1 on APFS, got $status"
+                    return 1
+                fi
+                assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                    "[pax-size $variant $mode] Refusal should report nothing changed" || return 1
+                assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                    "[pax-size $variant $mode] Refused unpack must leave everything intact" || return 1
+                assert_not_exists "$TEST_DIR/work/deep" \
+                    "[pax-size $variant $mode] --parents must not create parents on refusal" || return 1
+            done
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+            size_len=$(wc -c < "$new/size" | tr -d ' ')
+            assert_eq "$size_len" 800 "[pax-size $variant] 800-byte project/size should be restored" || return 1
+            if [[ "$variant" == nested-sessions ]]; then
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-s.jsonl" 2>/dev/null)" '{"one":1}' \
+                    "[pax-size $variant] Linux should restore agent-s.jsonl" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-${long_s}.jsonl" 2>/dev/null)" '{"two":2}' \
+                    "[pax-size $variant] Linux should restore agent-long-s.jsonl" || return 1
+            else
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
+                    "[pax-size $variant] Linux should restore NFC file" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
+                    "[pax-size $variant] Linux should restore NFD file" || return 1
+            fi
+        fi
+    done
+}
+
+# QA v8 P2-3: --force must refuse when TMPDIR places the extracted TEMP_DIR
+# inside the destination or a replaced session folder.
+test_context_unpack_force_refuses_tmpdir_inside_targets() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" new_enc variant scratch probe before mode status output
+    new_enc=$(encode_path "$new")
+
+    for variant in dest-tmp session-tmp; do
+        reset_unpack_fixture
+        mkdir -p "$new/scratch" "$MOCK_CLAUDE_DIR/projects/$new_enc/scratch"
+        echo keep-dest > "$new/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        echo ok > "$st/project/ok.txt"
+        write_archive "$st" "$archive" "$old"
+        if [[ "$variant" == dest-tmp ]]; then
+            scratch="$new/scratch"
+        else
+            scratch="$MOCK_CLAUDE_DIR/projects/$new_enc/scratch"
+        fi
+        probe=$(TMPDIR="$scratch" mktemp -d)
+        rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+        if [[ "$probe" != "$scratch"/* ]]; then
+            log_skip "Platform mktemp ignored TMPDIR override"
+            return 0
+        fi
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" -f "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [$variant $mode] expected exit 1, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "TMPDIR" "[$variant $mode] Refusal should mention TMPDIR" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[$variant $mode] Refused unpack must leave targets and sentinels intact" || return 1
+        done
+    done
+}
+
+# QA v8 P3: without perl (raw tar header reader), a case-insensitive FS must
+# refuse archives with non-ASCII or escaped paths outside project/ before writes.
+test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
+    local nfc nfd old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local pax_arc="$TEST_DIR/pax.claudepack" ascii_arc="$TEST_DIR/ascii.claudepack"
+    local safe_bin="$TEST_DIR/no-perl-bin" tool bin_path before mode status output
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+
+    reset_unpack_fixture
+    rm -rf "$safe_bin"
+    mkdir -p "$safe_bin"
+    for tool in bash sh tar gzip sed awk grep cat cp mv rm mkdir rmdir mktemp find wc tr cut paste comm sort head tail basename dirname readlink du ls date ln chmod env stat touch xargs sleep uname; do
+        bin_path=$(command -v "$tool" 2>/dev/null || true)
+        if [[ -n "$bin_path" && "$bin_path" == /* ]]; then
+            ln -s "$bin_path" "$safe_bin/$tool" 2>/dev/null || true
+        fi
+    done
+
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/session-context/file-history/$CTX_A/$nfc"
+    echo one > "$st/session-context/file-history/$CTX_A/$nfc/a"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl "session-context/file-history/$CTX_A/$nfc/a") || return 1
+    rm -rf "$st/session-context/file-history/$CTX_A/$nfc"
+    mkdir -p "$st/session-context/file-history/$CTX_A/$nfd"
+    echo two > "$st/session-context/file-history/$CTX_A/$nfd/b"
+    (cd "$st" && tar --format=pax -rf ../fixture.tar "session-context/file-history/$CTX_A/$nfd/b") || return 1
+    gzip -c "$TEST_DIR/fixture.tar" > "$pax_arc" || return 1
+    rm -f "$TEST_DIR/fixture.tar"
+
+    rm -rf "$st/session-context"
+    mkdir -p "$st/session-context/debug"
+    echo plain > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$ascii_arc" "$old"
+
+    if fs_is_case_insensitive; then
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$pax_arc" "$new" -p "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [no-perl pax $mode] expected exit 1 on APFS, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "perl" "[no-perl pax $mode] Diagnostic should mention perl" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[no-perl pax $mode] Refused unpack must leave everything intact" || return 1
+            assert_not_exists "$TEST_DIR/work/deep" \
+                "[no-perl pax $mode] --parents must not create parents on refusal" || return 1
+        done
+        output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$ascii_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" plain \
+            "[no-perl ascii] Plain ASCII archive should still unpack without perl" || return 1
+    else
+        output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$pax_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
+            "[no-perl linux] Should restore NFC file" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
+            "[no-perl linux] Should restore NFD file" || return 1
+    fi
+}
+
+# QA v9 P2-1: when extraction runs on a case-sensitive temp dir for a
+# case-insensitive destination, non-ASCII paths outside project/ must be
+# refused conservatively before any write while pure ASCII archives pass.
+test_context_unpack_mixed_fs_non_ascii_guard() {
+    local long_s old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local u_arc="$TEST_DIR/unicode.claudepack" a_arc="$TEST_DIR/ascii.claudepack" output status
+    long_s=$(printf '\305\277')
+    reset_unpack_fixture
+
+    # Helper unit checks (literal backslash is ASCII when check_bs=0, flagged when check_bs=1)
+    status=0
+    clamp_helper _listing_has_non_ascii_non_project $'sessions/escaped\\n\nproject/caf\303\251' 0 || status=$?
+    assert_eq "$status" 1 "ASCII backslash and project/ non-ASCII must pass raw check" || return 1
+    status=0
+    clamp_helper _listing_has_non_ascii_non_project "sessions/agent-${long_s}.jsonl" 0 || status=$?
+    assert_eq "$status" 0 "Non-ASCII session path must be detected" || return 1
+    status=0
+    clamp_helper _listing_has_non_ascii_non_project 'session-context/debug/\303\251' 1 || status=$?
+    assert_eq "$status" 0 "Escaped tar -tzf non-project path must be detected when check_bs=1" || return 1
+
+    # Build a non-ASCII archive and a pure ASCII control
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/sessions/$CTX_A/subagents"
+    printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl) || return 1
+    rm -f "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    printf '{"two":2}\n' > "$st/sessions/$CTX_A/subagents/agent-${long_s}.jsonl"
+    (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-${long_s}.jsonl") || return 1
+    gzip -c "$TEST_DIR/fixture.tar" > "$u_arc" || return 1
+    rm -f "$TEST_DIR/fixture.tar"
+
+    rm -rf "$st/sessions/$CTX_A"
+    mkdir -p "$st/session-context/debug"
+    echo plain > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$a_arc" "$old" || return 1
+
+    # Simulate case-sensitive temp probe + case-insensitive destination
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$u_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 1 "Mixed-FS non-ASCII archive must be refused" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "case-sensitive temp directory and a case-insensitive destination" \
+        "Refusal should explain the mixed-filesystem guard" || return 1
+    assert_not_exists "$TEST_DIR/work/deep" "No parent directory may be created on refusal" || return 1
+
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$a_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 0 "Mixed-FS pure ASCII control must still pass" || { printf '%s\n' "$output"; return 1; }
+}
+
+# QA v9 P2-2: indirect TMPDIR paths ("$new/../scratch" or via an intermediate
+# symlink inside a target deleted by --force) must be canonicalized so unpack
+# completes without breaking TEMP_DIR or leaking extracted trees.
+test_context_unpack_force_resolves_indirect_tmpdir() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" new_enc variant probe output scratch leaked
+    new_enc=$(encode_path "$new")
+
+    reset_unpack_fixture
+    mkdir -p "$TEST_DIR/scratch" "$TEST_DIR/outside"
+    probe=$(TMPDIR="$TEST_DIR/scratch" mktemp -d)
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ "$probe" != "$TEST_DIR/scratch"/* ]]; then
+        log_skip "Platform mktemp ignored TMPDIR override"
+        return 0
+    fi
+
+    for variant in dotdot-dest link-in-dest link-in-session outward-link-in-dest outward-lf-sibling; do
+        reset_unpack_fixture
+        rm -rf "$TEST_DIR/scratch" "$TEST_DIR/outside" "$TEST_DIR/tmp-link" "$new"$'\n'
+        mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc" "$TEST_DIR/scratch" "$TEST_DIR/outside"
+        echo keep-dest > "$new/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$st/sessions/$CTX_A.jsonl"
+        echo ok > "$st/project/ok.txt"
+        mkdir -p "$st/session-context/debug"
+        echo low > "$st/session-context/debug/$CTX_A.txt"
+        write_archive "$st" "$archive" "$old" || return 1
+
+        case "$variant" in
+            dotdot-dest)
+                mkdir -p "$TEST_DIR/work/scratch"
+                scratch="$new/../scratch"
+                ;;
+            link-in-dest)
+                make_test_symlink "$TEST_DIR/outside" "$new/link" || return $?
+                make_test_symlink "$new/link" "$TEST_DIR/tmp-link" || return $?
+                scratch="$TEST_DIR/tmp-link"
+                ;;
+            link-in-session)
+                make_test_symlink "$TEST_DIR/outside" "$MOCK_CLAUDE_DIR/projects/$new_enc/link" || return $?
+                make_test_symlink "$MOCK_CLAUDE_DIR/projects/$new_enc/link" "$TEST_DIR/tmp-link" || return $?
+                scratch="$TEST_DIR/tmp-link"
+                ;;
+            outward-link-in-dest)
+                make_test_symlink "$TEST_DIR/outside" "$new/link" || return $?
+                scratch="$new/link"
+                ;;
+            outward-lf-sibling)
+                mkdir -p "$new"$'\n'
+                make_test_symlink "$new"$'\n' "$new/link" || return $?
+                scratch="$new/link"
+                ;;
+        esac
+        output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "[$variant] Dry run must keep destination sentinel" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt" 2>/dev/null)" keep-sess "[$variant] Dry run must keep session sentinel" || return 1
+        output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_lacks "$output" "Rollback" "[$variant] Successful unpack must not trigger rollback" || return 1
+        assert_eq "$(cat "$new/ok.txt" 2>/dev/null)" ok "[$variant] Project should unpack cleanly" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low "[$variant] Context should restore cleanly" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "[$variant] Transcript should rewrite cleanly" || return 1
+        leaked=$(find "$TEST_DIR/work/scratch" "$TEST_DIR/scratch" "$TEST_DIR/outside" -mindepth 1 -maxdepth 1 2>/dev/null)
+        if [[ -d "$new"$'\n' ]]; then
+            leaked="${leaked}$(find "$new"$'\n' -mindepth 1 -maxdepth 1 2>/dev/null)"
+        fi
+        assert_eq "$leaked" "" "[$variant] No extracted TEMP_DIR should leak" || return 1
+    done
+    rm -rf "$new"$'\n'
+}
+
+# QA v10 P2-1: trailing LF in TMPDIR's physical directory must survive when
+# creating TRANSCRIPT_BACKUP_DIR so --force transcript rewriting never fails
+# after deleting the existing destination and session directories.
+test_context_unpack_force_lf_tmpdir_transcript_rewrite() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" new_enc probe output scratch tmp_link leaked
+    new_enc=$(encode_path "$new")
+
+    # Part A: helper contract runs on all platforms
+    output=$(bash -c '
+        source "$1"
+        check() {
+            parent_dir_exact "$1"
+            if [[ "$REPLY" != "$2" ]]; then
+                printf "FAIL %q: got %q want %q\n" "$1" "$REPLY" "$2"
+                exit 1
+            fi
+        }
+        check "$2" "$3"
+        check "/tmp.XXXXXX" "/"
+        check "/" "/"
+        check "C:/tmp.XXXXXX" "C:/"
+        check "C:/" "C:/"
+    ' _ "$SCRIPT" $'/home/nl/scratch\n/tmp.XXXXXX' $'/home/nl/scratch\n' 2>&1) || { printf '%s\n' "$output"; return 1; }
+
+    # Part B: end-to-end CLI check wherever mktemp honors TMPDIR
+    reset_unpack_fixture
+    scratch="$TEST_DIR/"$'scratch\n'
+    tmp_link="$TEST_DIR/tmp-lf"
+    rm -rf "$scratch" "$tmp_link"
+    mkdir -p "$scratch"
+    probe=$(TMPDIR="$scratch" mktemp -d)
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ "$probe" != "$scratch"/* ]]; then
+        log_skip "Platform mktemp ignored TMPDIR override"
+        return 0
+    fi
+
+    mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc"
+    echo keep-dest > "$new/keep.txt"
+    echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+    make_test_symlink "$scratch" "$tmp_link" || return $?
+    stage_minimal_archive "$st" "$old"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$st/sessions/$CTX_A.jsonl"
+    echo ok > "$st/project/ok.txt"
+    mkdir -p "$st/session-context/debug"
+    echo low > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$archive" "$old" || return 1
+
+    output=$(TMPDIR="$tmp_link" "$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "Dry run must keep destination sentinel" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt" 2>/dev/null)" keep-sess "Dry run must keep session sentinel" || return 1
+
+    output=$(TMPDIR="$tmp_link" "$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "Rollback" "LF TMPDIR unpack must not trigger rollback" || return 1
+    assert_eq "$(cat "$new/ok.txt" 2>/dev/null)" ok "Project should unpack cleanly with LF TMPDIR" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low "Context should restore cleanly with LF TMPDIR" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "Transcript cwd should rewrite cleanly with LF TMPDIR" || return 1
+    leaked=$(find "$scratch" -mindepth 1 2>/dev/null)
+    assert_eq "$leaked" "" "No temporary directories should leak in LF scratch dir" || return 1
+}
+
+# QA v10 P2-2: AppleDouble sidecars (._s and ._ſ) materialized on a
+# case-sensitive temp dir must be caught by the mixed-filesystem guard before
+# preview completes or any target write occurs.
+test_context_unpack_mixed_fs_appledouble_sidecars() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/new" st="$TEST_DIR/stage"
+    local u_arc="$TEST_DIR/apple-unicode.claudepack" a_arc="$TEST_DIR/apple-ascii.claudepack"
+    local probe_out="$TEST_DIR/probe-out" sample_u="$TEST_DIR/sample-u" sample_a="$TEST_DIR/sample-a"
+    local long_s status output
+    long_s=$(printf '\305\277')
+    reset_unpack_fixture
+
+    # Part A: helper contract runs on all platforms
+    rm -rf "$sample_u" "$sample_a"
+    mkdir -p "$sample_u/project" "$sample_u/sessions/$CTX_A/subagents"
+    echo ok > "$sample_u/project/README.md"
+    printf '\000\005\026\007stub' > "$sample_u/sessions/$CTX_A/subagents/._${long_s}"
+    mkdir -p "$sample_a/project" "$sample_a/sessions/$CTX_A/subagents"
+    printf 'ok\n' > "$sample_a/project/caf$(printf '\303\251').txt"
+    printf '\000\005\026\007stub' > "$sample_a/sessions/$CTX_A/subagents/._s"
+    echo ok > "$sample_a/sessions/$CTX_A/subagents/"$'line\nbreak'
+
+    status=0
+    output=$(bash -c 'source "$1"; _extracted_has_non_ascii_non_project "$2"' _ "$SCRIPT" "$sample_u" 2>&1) || status=$?
+    assert_eq "$status" 0 "Extracted non-ASCII AppleDouble sidecar must be detected" || { printf '%s\n' "$output"; return 1; }
+    status=0
+    output=$(bash -c 'source "$1"; _extracted_has_non_ascii_non_project "$2"' _ "$SCRIPT" "$sample_a" 2>&1) || status=$?
+    assert_eq "$status" 1 "Pure ASCII non-project entries (with project/ non-ASCII and LF name) must pass" || { printf '%s\n' "$output"; return 1; }
+
+    # Part B: simulated mixed-FS prepare_unpack_snapshot check when tar materializes AppleDouble
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/sessions/$CTX_A/subagents"
+    printf '\000\005\026\007stub1' > "$st/sessions/$CTX_A/subagents/._s"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -czf "$a_arc" manifest.json project sessions history-entries.jsonl) || return 1
+    printf '\000\005\026\007stub2' > "$st/sessions/$CTX_A/subagents/._${long_s}"
+    (cd "$st" && tar --format=pax -czf "$u_arc" manifest.json project sessions history-entries.jsonl) || return 1
+
+    rm -rf "$probe_out"
+    mkdir -p "$probe_out"
+    tar -xzf "$u_arc" -C "$probe_out" || return 1
+    if [[ -z "$(find "$probe_out/sessions/$CTX_A/subagents" -type f 2>/dev/null)" ]]; then
+        log_skip "Platform tar did not materialize AppleDouble sidecars"
+        return 0
+    fi
+
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$u_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 1 "Mixed-FS AppleDouble Unicode sidecars must be refused" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "case-sensitive temp directory and a case-insensitive destination" \
+        "Refusal should explain the mixed-filesystem guard" || return 1
+    assert_not_exists "$TEST_DIR/work/deep" "No parent directory may be created on AppleDouble refusal" || return 1
+
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$a_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 0 "Mixed-FS pure-ASCII AppleDouble control must still pass" || { printf '%s\n' "$output"; return 1; }
+}
+
+# QA v11 P2: transcript backup under originals/ must preserve a trailing LF
+# in the transcript parent directory so --force unpack never fails after
+# deleting both existing target directories.
+test_context_unpack_force_lf_transcript_parent_dir() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new"
+    local old_enc new_enc archive="$TEST_DIR/nested-lf.claudepack" sub output nested_file
+    old_enc=$(encode_path "$old")
+    new_enc=$(encode_path "$new")
+
+    reset_unpack_fixture
+    rm -f "$archive"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A/subagents/"$'nested\n'
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    sub="$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A/subagents/"$'nested\n'
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$sub/entry.jsonl"
+
+    output=$("$SCRIPT" --pack "$old" "$archive" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc"
+    echo keep-dest > "$new/keep.txt"
+    echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "Dry run must keep destination sentinel" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt" 2>/dev/null)" keep-sess "Dry run must keep session sentinel" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "Rollback" "LF transcript parent unpack must not trigger rollback" || return 1
+    assert_eq "$(cat "$new/README.md" 2>/dev/null)" orig-marker "Project marker should unpack cleanly" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "Root transcript cwd should rewrite cleanly" || return 1
+    nested_file="$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/"$'nested\n'"/entry.jsonl"
+    assert_eq "$(cat "$nested_file" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "LF-parent nested transcript cwd should rewrite cleanly" || return 1
+}
+
+# QA v11 P3: path_is_or_under and resolve_absolute_path must preserve a
+# trailing LF in a sibling directory name so it is never confused with the
+# non-LF directory.
+test_path_is_or_under_preserves_lf_sibling() {
+    local sib="$TEST_DIR/sib" sib_lf="$TEST_DIR/"$'sib\n' output status
+    rm -rf "$sib" "$sib_lf"
+    mkdir -p "$sib" "$sib_lf"
+    if [[ "$sib" -ef "$sib_lf" ]]; then
+        rm -rf "$sib" "$sib_lf"
+        echo "  Assertion failed: sib and sib+LF unexpectedly share an inode"
+        return 1
+    fi
+    : > "$sib_lf/arc.claudepack"
+
+    status=0
+    output=$(bash -c 'source "$1"; path_is_or_under "$2" "$3"' _ "$SCRIPT" "$sib_lf/tmp.XXXXXX" "$sib" 2>&1) || status=$?
+    assert_eq "$status" 1 "Child of LF sibling must not match non-LF dir" || { printf '%s\n' "$output"; rm -rf "$sib" "$sib_lf"; return 1; }
+
+    status=0
+    output=$(bash -c 'source "$1"; path_is_or_under "$2" "$3"' _ "$SCRIPT" "$sib/tmp.XXXXXX" "$sib" 2>&1) || status=$?
+    assert_eq "$status" 0 "Child of target dir must match target dir" || { printf '%s\n' "$output"; rm -rf "$sib" "$sib_lf"; return 1; }
+
+    output=$(bash -c 'source "$1"; resolve_absolute_path "$2"' _ "$SCRIPT" "$sib_lf/arc.claudepack" 2>&1) || {
+        printf '%s\n' "$output"; rm -rf "$sib" "$sib_lf"; return 1
+    }
+    assert_eq "$output" "$sib_lf/arc.claudepack" "resolve_absolute_path must preserve LF in file parent dir" || { rm -rf "$sib" "$sib_lf"; return 1; }
+    rm -rf "$sib" "$sib_lf"
+}
+
+# QA v12 P1 + P2-1: project destinations containing a literal newline must be
+# refused before any write (including when the archive sits inside the selected
+# LF directory or when the child directory does not exist yet), while unpacking
+# an archive from an LF sibling into the plain sibling still succeeds.
+test_unpack_rejects_lf_destination_and_preserves_siblings() {
+    local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/new"
+    local selected old_enc plain_enc selected_enc child_enc archive neutral_arc output status
+    selected="${plain}"$'\n'
+    old_enc=$(encode_path "$old")
+    plain_enc=$(encode_path "$plain")
+    selected_enc=$(encode_path "$selected")
+    child_enc=$(encode_path "$plain/child")
+    archive="$selected/a.claudepack"
+    neutral_arc="$TEST_DIR/neutral.claudepack"
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$selected" "$neutral_arc"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+
+    output=$("$SCRIPT" --pack "$old" "$neutral_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    mkdir -p "$selected"
+    cp "$neutral_arc" "$archive" || return 1
+    rm -f "$neutral_arc"
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    mkdir -p "$plain" "$MOCK_CLAUDE_DIR/projects/$plain_enc" "$MOCK_CLAUDE_DIR/projects/$selected_enc"
+    echo keep-plain > "$plain/keep.txt"
+    echo keep-selected > "$selected/keep.txt"
+    echo keep-plain-sess > "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt"
+    echo keep-selected-sess > "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt"
+
+    # P1 reverse case: archive inside selected LF dir, destination is selected LF dir
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$("$SCRIPT" --unpack "$archive" "$selected" "$mode" -f 2>&1) || status=$?
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$selected" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "LF destination ($mode) must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_output_has "$output" "cannot contain a newline" "LF destination ($mode) refusal must mention newline" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "Plain sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$selected/keep.txt" 2>/dev/null)" keep-selected "Selected sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt" 2>/dev/null)" keep-plain-sess "Plain session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt" 2>/dev/null)" keep-selected-sess "Selected session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_exists "$archive" "Archive inside LF dir must stay intact" || { rm -rf "$selected"; return 1; }
+    done
+
+    # P2-1 unpack: absent child under LF dir must not touch plain/child decoy
+    mkdir -p "$plain/child" "$MOCK_CLAUDE_DIR/projects/$child_enc"
+    echo keep-child > "$plain/child/keep.txt"
+    echo keep-child-sess > "$MOCK_CLAUDE_DIR/projects/$child_enc/keep.txt"
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$("$SCRIPT" --unpack "$archive" "$selected/child" "$mode" -f 2>&1) || status=$?
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$selected/child" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "Absent LF-parent unpack ($mode) must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_output_has "$output" "cannot contain a newline" "Absent LF-parent unpack ($mode) refusal must mention newline" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/child/keep.txt" 2>/dev/null)" keep-child "Plain child sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$child_enc/keep.txt" 2>/dev/null)" keep-child-sess "Plain child session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_not_exists "$selected/child" "Absent LF child must not be created" || { rm -rf "$selected"; return 1; }
+    done
+
+    # Control: archive inside LF sibling unpacked to plain sibling must succeed
+    output=$("$SCRIPT" --unpack "$archive" "$plain" --dry-run -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "Control dry-run must keep plain sentinel" || { rm -rf "$selected"; return 1; }
+    output=$("$SCRIPT" --unpack "$archive" "$plain" -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$plain/README.md" 2>/dev/null)" orig-marker "Control unpack must restore plain marker" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$plain")\"}" "Control unpack must rewrite plain cwd" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$selected/keep.txt" 2>/dev/null)" keep-selected "Control unpack must leave LF sibling intact" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt" 2>/dev/null)" keep-selected-sess "Control unpack must leave LF session intact" || { rm -rf "$selected"; return 1; }
+    assert_exists "$archive" "Control unpack must leave archive in LF sibling intact" || { rm -rf "$selected"; return 1; }
+    rm -rf "$selected"
+}
+
+# QA v12 P2-1 pack: --pack -f to an absent file under an LF-ending parent
+# directory must write the LF output file and leave a decoy under the plain
+# sibling untouched.
+test_pack_force_absent_lf_parent_preserves_plain_decoy() {
+    local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/out" lf_dir old_enc output listing
+    lf_dir="${plain}"$'\n'
+    old_enc=$(encode_path "$old")
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$lf_dir"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc" "$plain" "$lf_dir"
+    echo orig-data > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    echo decoy-sentinel > "$plain/output.claudepack"
+
+    output=$("$SCRIPT" --pack "$old" "$lf_dir/output.claudepack" -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir"; return 1; }
+    assert_exists "$lf_dir/output.claudepack" "Packed archive must be created under LF parent" || { rm -rf "$lf_dir"; return 1; }
+    listing=$(tar -tzf "$lf_dir/output.claudepack" 2>&1) || { printf '%s\n' "$listing"; rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$listing" "manifest.json" "Packed archive must contain manifest.json" || { rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$listing" "project/README.md" "Packed archive must contain project/README.md" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$plain/output.claudepack" 2>/dev/null)" decoy-sentinel "Plain sibling decoy file must stay untouched" || { rm -rf "$lf_dir"; return 1; }
+    rm -rf "$lf_dir"
+}
+
+# QA v12 P2-2: dir_is_case_insensitive must preserve trailing LF bytes when
+# toggling ASCII case on the first eligible entry and on the directory name,
+# while still skipping ambiguous hard-linked pairs on case-sensitive filesystems.
+test_dir_is_case_insensitive_preserves_lf_names() {
+    local base="$TEST_DIR/ci-lf" want got
+    rm -rf "$base"
+    mkdir -p "$base/only-lf" "$base/"$'empty\n'
+    : > "$base/only-lf/"$'!a\n'
+
+    want=0
+    bash -c 'source "$1"; dir_is_case_insensitive "$2" probe' _ "$SCRIPT" "$base" || want=$?
+
+    got=0
+    bash -c 'source "$1"; dir_is_case_insensitive "$2"' _ "$SCRIPT" "$base/only-lf" || got=$?
+    assert_eq "$got" "$want" "Single LF-ending entry must match filesystem case sensitivity" || { rm -rf "$base"; return 1; }
+
+    got=0
+    bash -c 'source "$1"; dir_is_case_insensitive "$2"' _ "$SCRIPT" "$base/"$'empty\n' || got=$?
+    assert_eq "$got" "$want" "Empty LF-ending dir must match filesystem case sensitivity" || { rm -rf "$base"; return 1; }
+
+    if [[ "$want" -eq 1 ]]; then
+        mkdir -p "$base/hl-lf"
+        : > "$base/hl-lf/"$'!a\n'
+        ln "$base/hl-lf/"$'!a\n' "$base/hl-lf/"$'!A\n'
+        got=0
+        bash -c 'source "$1"; dir_is_case_insensitive "$2"' _ "$SCRIPT" "$base/hl-lf" || got=$?
+        assert_eq "$got" 1 "Hard-linked LF pair on case-sensitive FS must be skipped as ambiguous" || { rm -rf "$base"; return 1; }
+    fi
+    rm -rf "$base"
+}
+
+# QA v13 P1-1: --unpack --force must refuse when the archive sits inside the
+# destination behind an LF-ending symlink hop or an LF-ending archive basename
+# beside a plain decoy symlink pointing outside the destination.
+test_unpack_force_lf_symlink_chain_archive_guard() {
+    local old="$TEST_DIR/work/orig" dest="$TEST_DIR/work/dest"
+    local old_enc dest_enc base_arc target_arc mid link outside_arc chain mode output status
+    old_enc=$(encode_path "$old")
+    dest_enc=$(encode_path "$dest")
+    base_arc="$TEST_DIR/base.claudepack"
+    outside_arc="$TEST_DIR/outside.claudepack"
+
+    reset_unpack_fixture
+    rm -f "$base_arc" "$outside_arc"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    output=$("$SCRIPT" --pack "$old" "$base_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    for chain in lf-mid lf-basename plain-mid; do
+        rm -rf "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc" "$TEST_DIR/mid" "$TEST_DIR/mid"$'\n' \
+            "$TEST_DIR/link" "$TEST_DIR/link-lf" "$TEST_DIR/link-plain" "$outside_arc"
+        mkdir -p "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc"
+        echo keep-dest > "$dest/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt"
+        cp "$base_arc" "$outside_arc" || return 1
+
+        case "$chain" in
+            lf-mid)
+                target_arc="$dest/a.claudepack"
+                cp "$base_arc" "$target_arc" || return 1
+                mid="$TEST_DIR/mid"$'\n'
+                link="$TEST_DIR/link"
+                make_test_symlink "$target_arc" "$mid" || return $?
+                make_test_symlink "$mid" "$link" || return $?
+                ;;
+            lf-basename)
+                target_arc="$dest/a.claudepack"$'\n'
+                cp "$base_arc" "$target_arc" || return 1
+                make_test_symlink "$outside_arc" "$dest/a.claudepack" || return $?
+                link="$TEST_DIR/link-lf"
+                make_test_symlink "$target_arc" "$link" || return $?
+                ;;
+            plain-mid)
+                target_arc="$dest/a.claudepack"
+                cp "$base_arc" "$target_arc" || return 1
+                mid="$TEST_DIR/mid"
+                link="$TEST_DIR/link-plain"
+                make_test_symlink "$target_arc" "$mid" || return $?
+                make_test_symlink "$mid" "$link" || return $?
+                ;;
+        esac
+
+        for mode in --dry-run ""; do
+            status=0
+            if [[ -n "$mode" ]]; then
+                output=$("$SCRIPT" --unpack "$link" "$dest" "$mode" -f 2>&1) || status=$?
+            else
+                output=$("$SCRIPT" --unpack "$link" "$dest" -f 2>&1) || status=$?
+            fi
+            assert_eq "$status" 1 "[$chain $mode] Must refuse archive inside --force destination" || { printf '%s\n' "$output"; return 1; }
+            assert_output_has "$output" "would remove" "[$chain $mode] Refusal should explain deletion guard" || return 1
+            assert_exists "$target_arc" "[$chain $mode] Target archive must stay intact" || return 1
+            if [[ ! "$link" -ef "$target_arc" ]]; then
+                echo "  Assertion failed: [$chain $mode] Symlink no longer matches target archive"
+                return 1
+            fi
+            cmp -s "$base_arc" "$target_arc" || { echo "  Assertion failed: [$chain $mode] Archive bytes changed"; return 1; }
+            assert_eq "$(cat "$dest/keep.txt" 2>/dev/null)" keep-dest "[$chain $mode] Destination sentinel must stay intact" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt" 2>/dev/null)" keep-sess "[$chain $mode] Session sentinel must stay intact" || return 1
+        done
+    done
+    rm -f "$base_arc" "$outside_arc" "$TEST_DIR/mid" "$TEST_DIR/mid"$'\n' \
+        "$TEST_DIR/link" "$TEST_DIR/link-lf" "$TEST_DIR/link-plain"
+}
+
+# QA v13 P1-2: explicitly empty destination "" must be refused before any write
+# in both LF-ending and plain CWDs, while explicit "." and omitted --pack output
+# continue to work.
+test_unpack_force_rejects_empty_destination() {
+    local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/new"
+    local selected old_enc plain_enc selected_enc ext_arc sel_arc mode output status
+    selected="${plain}"$'\n'
+    old_enc=$(encode_path "$old")
+    plain_enc=$(encode_path "$plain")
+    selected_enc=$(encode_path "$selected")
+    ext_arc="$TEST_DIR/ext.claudepack"
+    sel_arc="$selected/a.claudepack"
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$selected" "$ext_arc"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    output=$("$SCRIPT" --pack "$old" "$ext_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    mkdir -p "$plain" "$selected" "$MOCK_CLAUDE_DIR/projects/$plain_enc" "$MOCK_CLAUDE_DIR/projects/$selected_enc"
+    cp "$ext_arc" "$sel_arc" || return 1
+    echo keep-plain > "$plain/keep.txt"
+    echo keep-selected > "$selected/keep.txt"
+    echo keep-plain-sess > "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt"
+    echo keep-selected-sess > "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt"
+
+    # Empty destination from LF-ending CWD
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$(cd "$selected" && "$SCRIPT" --unpack "$sel_arc" "" "$mode" -f 2>&1) || status=$?
+        else
+            output=$(cd "$selected" && "$SCRIPT" --unpack "$sel_arc" "" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "[lf-cwd $mode] Empty destination must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "[lf-cwd $mode] Plain sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$selected/keep.txt" 2>/dev/null)" keep-selected "[lf-cwd $mode] Selected sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt" 2>/dev/null)" keep-plain-sess "[lf-cwd $mode] Plain session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt" 2>/dev/null)" keep-selected-sess "[lf-cwd $mode] Selected session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        cmp -s "$ext_arc" "$sel_arc" || { echo "  Assertion failed: [lf-cwd $mode] Archive bytes changed"; rm -rf "$selected"; return 1; }
+    done
+
+    # Empty destination from plain CWD
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$(cd "$plain" && "$SCRIPT" --unpack "$ext_arc" "" "$mode" -f 2>&1) || status=$?
+        else
+            output=$(cd "$plain" && "$SCRIPT" --unpack "$ext_arc" "" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "[plain-cwd $mode] Empty destination must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "[plain-cwd $mode] Plain sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt" 2>/dev/null)" keep-plain-sess "[plain-cwd $mode] Plain session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+    done
+
+    # Explicit "." control still restores to plain CWD
+    output=$(cd "$plain" && "$SCRIPT" --unpack "$ext_arc" . -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$plain/README.md" 2>/dev/null)" orig-marker "Explicit dot destination must unpack into CWD" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$plain")\"}" "Explicit dot destination must rewrite cwd" || { rm -rf "$selected"; return 1; }
+
+    # Explicit empty --pack output rejected; omitted output still creates default archive
+    status=0
+    output=$("$SCRIPT" --pack "$plain" "" 2>&1) || status=$?
+    assert_eq "$status" 1 "Explicit empty --pack output must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    rm -f "$TEST_DIR/new.claudepack"
+    output=$(cd "$TEST_DIR" && "$SCRIPT" --pack "$plain" -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_exists "$TEST_DIR/new.claudepack" "Omitted --pack output must create default archive" || { rm -rf "$selected"; return 1; }
+    rm -rf "$selected" "$ext_arc" "$TEST_DIR/new.claudepack"
+}
+
+# QA v13 P2: automatic --fix discovery must use NUL-delimited find and skip
+# LF-bearing candidates instead of truncating them onto an unrelated sibling.
+test_fix_auto_skips_lf_candidate_preserves_plain_sibling() {
+    local old="$TEST_DIR/old/project" old_enc plain="$TEST_DIR/new" plain_enc lf_dir="$TEST_DIR/"$'new\n' found="$TEST_DIR/found/project" found_enc output
+    old_enc=$(encode_path "$old")
+    plain_enc=$(encode_path "$plain")
+    found_enc=$(encode_path "$found")
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$lf_dir" "$TEST_DIR/found"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc" "$plain" "$lf_dir/project"
+    echo keep-new > "$plain/keep.txt"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix --dry-run -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Dry-run auto-fix must warn about skipped LF candidate" || { rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Dry-run auto-fix must not pick truncated plain sibling" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-new "Dry-run must keep plain sibling intact" || { rm -rf "$lf_dir"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$plain_enc" "Dry-run must not create plain sibling session folder" || { rm -rf "$lf_dir"; return 1; }
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Auto-fix must warn about skipped LF candidate" || { rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Auto-fix must not pick truncated plain sibling" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-new "Auto-fix must keep plain sibling intact" || { rm -rf "$lf_dir"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$plain_enc" "Auto-fix must not move sessions to plain sibling" || { rm -rf "$lf_dir"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$old\"" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$old")\"}" "Broken transcript must stay intact" || { rm -rf "$lf_dir"; return 1; }
+
+    # Control: valid ordinary directory is still found and repaired while LF candidate is skipped
+    mkdir -p "$found"
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Control auto-fix should still warn about skipped LF candidate" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$found\"" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$found_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$found")\"}" "Control auto-fix must rewrite transcript to real match" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-new "Control auto-fix must keep plain sibling intact" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$plain_enc" "Control auto-fix must leave plain sibling session folder absent" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    rm -rf "$lf_dir" "$TEST_DIR/found"
+}
+
+# QA v14 P1: --unpack --force must fail closed when readlink fails on any hop,
+# when symlink resolution hits the depth limit, or when resolve_physical_path
+# returns an unresolved symlink, while an ordinary external link chain succeeds.
+test_unpack_force_refuses_readlink_failure_and_unresolved_symlink() {
+    local old="$TEST_DIR/work/orig" dest="$TEST_DIR/work/dest"
+    local old_enc dest_enc base_arc target_arc mid link ext_arc ext_mid ext_link
+    local badbin real_readlink fault mode output status
+    old_enc=$(encode_path "$old")
+    dest_enc=$(encode_path "$dest")
+    base_arc="$TEST_DIR/base.claudepack"
+    ext_arc="$TEST_DIR/ext.claudepack"
+    target_arc="$dest/a.claudepack"
+    mid="$TEST_DIR/mid"
+    link="$TEST_DIR/link"
+    ext_mid="$TEST_DIR/ext-mid"
+    ext_link="$TEST_DIR/ext-link"
+    badbin="$TEST_DIR/badbin"
+    real_readlink=$(command -v readlink)
+
+    reset_unpack_fixture
+    rm -rf "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc" "$base_arc" "$ext_arc" \
+        "$mid" "$link" "$ext_mid" "$ext_link" "$badbin" "$TEST_DIR/loop-a" "$TEST_DIR/loop-b"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    output=$("$SCRIPT" --pack "$old" "$base_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    mkdir -p "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc" "$badbin"
+    cp "$base_arc" "$target_arc" || return 1
+    echo keep-dest > "$dest/keep.txt"
+    echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt"
+    make_test_symlink "$target_arc" "$mid" || return $?
+    make_test_symlink "$mid" "$link" || return $?
+
+    for fault in fail-hop1 fail-hop2 fail-all; do
+        case "$fault" in
+            fail-hop1)
+                cat > "$badbin/readlink" <<EOF
+#!/bin/bash
+if [[ "\${1:-}" == -n && "\${2:-}" == "$link" ]]; then exit 1; fi
+exec "$real_readlink" "\$@"
+EOF
+                ;;
+            fail-hop2)
+                cat > "$badbin/readlink" <<EOF
+#!/bin/bash
+if [[ "\${1:-}" == -n && "\${2:-}" == "$mid" ]]; then exit 1; fi
+exec "$real_readlink" "\$@"
+EOF
+                ;;
+            fail-all)
+                cat > "$badbin/readlink" <<EOF
+#!/bin/bash
+exit 127
+EOF
+                ;;
+        esac
+        chmod +x "$badbin/readlink"
+        for mode in --dry-run ""; do
+            status=0
+            if [[ -n "$mode" ]]; then
+                output=$(PATH="$badbin:$PATH" "$SCRIPT" --unpack "$link" "$dest" "$mode" -f 2>&1) || status=$?
+            else
+                output=$(PATH="$badbin:$PATH" "$SCRIPT" --unpack "$link" "$dest" -f 2>&1) || status=$?
+            fi
+            assert_eq "$status" 1 "[$fault $mode] Must fail closed on readlink failure" || { printf '%s\n' "$output"; return 1; }
+            assert_output_has "$output" "Could not verify physical path of archive" \
+                "[$fault $mode] Refusal should explain archive physical-path verification failure" || return 1
+            cmp -s "$base_arc" "$target_arc" || { echo "  Assertion failed: [$fault $mode] Archive bytes changed"; return 1; }
+            if [[ ! "$link" -ef "$target_arc" ]]; then
+                echo "  Assertion failed: [$fault $mode] Symlink no longer matches target archive"
+                return 1
+            fi
+            assert_eq "$(cat "$dest/keep.txt" 2>/dev/null)" keep-dest "[$fault $mode] Destination sentinel must stay intact" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt" 2>/dev/null)" keep-sess "[$fault $mode] Session sentinel must stay intact" || return 1
+        done
+    done
+
+    # Depth-limit symlink loop must fail resolve_physical_path
+    make_test_symlink "$TEST_DIR/loop-b" "$TEST_DIR/loop-a" || return $?
+    make_test_symlink "$TEST_DIR/loop-a" "$TEST_DIR/loop-b" || return $?
+    status=0
+    output=$(bash -c 'source "$1"; resolve_physical_path "$2"' _ "$SCRIPT" "$TEST_DIR/loop-a" 2>&1) || status=$?
+    assert_eq "$status" 1 "Symlink loop must fail resolve_physical_path" || { printf '%s\n' "$output"; return 1; }
+
+    # Unresolved symlink returned by resolve_physical_path must be rejected by validate_unpack
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        FORCE=true
+        trap cleanup EXIT
+        real_rpp=$(declare -f resolve_physical_path)
+        eval "${real_rpp/resolve_physical_path/__real_resolve_physical_path}"
+        resolve_physical_path() {
+            if [[ "$1" == "$ARCHIVE_PATH" ]]; then
+                printf "%s\n" "$ARCHIVE_PATH"
+                return 0
+            fi
+            __real_resolve_physical_path "$@"
+        }
+        validate_unpack
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$link" "$dest" 2>&1) || status=$?
+    assert_eq "$status" 1 "Unresolved symlink from resolve_physical_path must be refused" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Could not verify physical path of archive" \
+        "Unresolved symlink refusal should mention archive physical-path verification" || return 1
+    assert_eq "$(cat "$dest/keep.txt" 2>/dev/null)" keep-dest "Destination sentinel must stay intact after unresolved-link refusal" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt" 2>/dev/null)" keep-sess "Session sentinel must stay intact after unresolved-link refusal" || return 1
+
+    # Ordinary external symlink chain control must still succeed
+    cp "$base_arc" "$ext_arc" || return 1
+    make_test_symlink "$ext_arc" "$ext_mid" || return $?
+    make_test_symlink "$ext_mid" "$ext_link" || return $?
+    output=$("$SCRIPT" --unpack "$ext_link" "$dest" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$dest/README.md" 2>/dev/null)" orig-marker "External symlink chain should unpack cleanly" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$dest")\"}" \
+        "External symlink chain should rewrite transcript cwd" || return 1
+    rm -rf "$base_arc" "$ext_arc" "$mid" "$link" "$ext_mid" "$ext_link" "$badbin" "$TEST_DIR/loop-a" "$TEST_DIR/loop-b"
+}
+
+# QA v14 P2: automatic --fix must compare basenames literally so skipping an
+# LF candidate with a glob metacharacter (like demo?) never leaves a wildcard
+# match (demoX) as the sole candidate.
+test_fix_auto_literal_basename_ignores_wildcards_with_lf() {
+    local old="$TEST_DIR/old/demo?" old_enc lf_dir="$TEST_DIR/"$'new\n'
+    local demox="$TEST_DIR/unrelated/demoX" demox_enc found="$TEST_DIR/found/demo?" found_enc output
+    old_enc=$(encode_path "$old")
+    demox_enc=$(encode_path "$demox")
+    found_enc=$(encode_path "$found")
+
+    reset_unpack_fixture
+    rm -rf "$TEST_DIR/new" "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc" "$TEST_DIR/new" "$lf_dir/demo?" "$demox"
+    echo keep-demox > "$demox/keep.txt"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix --dry-run -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Dry-run auto-fix must warn about skipped LF literal match" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Dry-run auto-fix must not treat demoX as a match for demo?" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_lacks "$output" "demoX" "Dry-run auto-fix must not propose wildcard match demoX" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_eq "$(cat "$demox/keep.txt" 2>/dev/null)" keep-demox "Dry-run must keep demoX intact" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$demox_enc" "Dry-run must not create demoX session folder" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Auto-fix must warn about skipped LF literal match" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Auto-fix must not treat demoX as a match for demo?" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_lacks "$output" "demoX" "Auto-fix must not propose wildcard match demoX" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_eq "$(cat "$demox/keep.txt" 2>/dev/null)" keep-demox "Auto-fix must keep demoX intact" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$demox_enc" "Auto-fix must not move session to demoX" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$old\"" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$old")\"}" \
+        "Broken transcript must stay intact when only LF and wildcard directories exist" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+
+    # Valid literal control alongside both LF literal and wildcard decoy
+    mkdir -p "$found"
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Control auto-fix should still warn about skipped LF candidate" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$found\"" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$found_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$found")\"}" \
+        "Control auto-fix must rewrite transcript to literal demo?" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$demox/keep.txt" 2>/dev/null)" keep-demox "Control auto-fix must keep demoX intact" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$demox_enc" "Control auto-fix must leave demoX session folder absent" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"
+}
+
+# QA v9 P3: snapshot_tree must detect content changes inside filenames ending
+# with a literal newline and produce zero stderr.
+test_snapshot_tree_detects_lf_filename_change() {
+    local d="$TEST_DIR/lf-snap" err_file="$TEST_DIR/lf-snap.err" s1 s2
+    rm -rf "$d" "$err_file"
+    mkdir -p "$d"
+    echo abc > "$d/"$'file\n'
+    s1=$(snapshot_tree "$d" 2> "$err_file")
+    assert_eq "$(cat "$err_file")" "" "snapshot_tree must emit no stderr on LF filenames" || return 1
+    echo xyz > "$d/"$'file\n'
+    s2=$(snapshot_tree "$d" 2> "$err_file")
+    assert_eq "$(cat "$err_file")" "" "snapshot_tree must emit no stderr on second run" || return 1
+    if [[ "$s1" == "$s2" ]]; then
+        echo "  Assertion failed: snapshot_tree treated abc and xyz in LF filename as equal"
+        return 1
+    fi
+
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -4292,6 +7730,97 @@ main() {
         test_fix_rejects_empty_or_partial_operands
         test_empty_path_arguments_rejected
         test_fix_auto_without_history_file
+        # additional context directories (issue #5)
+        test_extra_dirs_move
+        test_extra_dirs_move_dry_run
+        test_extra_dirs_move_rollback
+        test_extra_dirs_merge_and_rollback
+        test_extra_dirs_fix_explicit_and_rollback
+        test_extra_dirs_fix_only_extras
+        test_extra_dirs_fix_auto
+        test_extra_dirs_refuse_symlinks_and_collisions
+        test_extra_dirs_nested_project
+        test_extra_dirs_root_overlaps_child
+        test_context_remove
+        test_context_rejects_unsafe_session_ids
+        test_context_pack_unpack
+        test_context_unpack_old_archive
+        test_context_unpack_refuses_unsafe_entries
+        test_context_info
+        test_prune_keeps_context_dirs
+        # QA v1 regressions (issue #5)
+        test_context_shared_root_legacy_only
+        test_context_shared_root_dual_indexed
+        test_context_same_encoding_fix_not_refused
+        test_context_unpack_large_session_list
+        test_context_unpack_refuses_symlinked_roots
+        test_context_fake_transcripts_not_evidence
+        test_context_remove_keeps_dotdot_shared_session
+        test_context_pack_preview_skips_symlinks
+        test_context_unpack_rollback_removes_new_parents
+        test_context_unpack_preview_regular_legacy_file
+        # QA v2 regressions (issue #5)
+        test_context_case_alias_legacy_only
+        test_context_case_alias_dual_indexed
+        test_context_case_names_distinct_when_case_sensitive
+        test_extra_dirs_refuse_third_party_destination_owner
+        test_extra_dirs_destination_own_entry_merges
+        test_context_unpack_hardlink_transcript
+        test_context_pack_unpack_local_hardlinks
+        # QA v3 regressions (issue #5)
+        test_extra_dirs_refuse_nested_destination_sibling_owner
+        test_extra_dirs_refuse_unmigrated_child_at_new_root
+        test_extra_dirs_nested_destination_own_entry_merges
+        test_context_unpack_hardlink_transcript_name_suffix
+        # QA v4 regressions (issue #5)
+        test_extra_dirs_refuse_stale_cwd_sibling_exemption
+        test_extra_dirs_fix_cwd_only_nested_pair
+        test_context_pack_unpack_transcript_name_sibling_dir
+        test_context_unpack_transcript_name_siblings
+        test_context_unpack_spaced_owner_records
+        # QA v5 regressions (issue #5)
+        test_context_unpack_case_distinct_transcripts
+        test_context_unpack_case_changed_sessions_hardlink
+        test_context_unpack_hardlinked_context_entry
+        test_context_unpack_case_variant_context_hardlink
+        test_context_unpack_dot_prefixed_context
+        test_dir_is_case_insensitive_read_only
+        # QA v6 regressions (issue #5)
+        test_context_unpack_immutable_snapshot_and_archive_in_dest
+        test_context_unpack_unicode_long_s_aliases
+        test_context_unpack_unicode_nfc_nfd_collision
+        test_dir_is_case_insensitive_ignores_hardlinks
+        # QA v7 regressions (issue #5)
+        test_context_unpack_force_symlink_archive_guard
+        test_context_unpack_pax_nested_sessions_and_dir_prefix_collisions
+        test_context_unpack_missing_or_capitalized_project_root
+        test_context_unpack_force_empty_sessions_keeps_session_folder_archive
+        # QA v8 regressions (issue #5)
+        test_context_unpack_escaped_newline_pair_does_not_mask_collision
+        test_context_unpack_pax_size_override_does_not_truncate_raw_check
+        test_context_unpack_force_refuses_tmpdir_inside_targets
+        test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs
+        # QA v9 regressions (issue #5)
+        test_context_unpack_mixed_fs_non_ascii_guard
+        test_context_unpack_force_resolves_indirect_tmpdir
+        test_snapshot_tree_detects_lf_filename_change
+        # QA v10 regressions (issue #5)
+        test_context_unpack_force_lf_tmpdir_transcript_rewrite
+        test_context_unpack_mixed_fs_appledouble_sidecars
+        # QA v11 regressions (issue #5)
+        test_context_unpack_force_lf_transcript_parent_dir
+        test_path_is_or_under_preserves_lf_sibling
+        # QA v12 regressions (issue #5)
+        test_unpack_rejects_lf_destination_and_preserves_siblings
+        test_pack_force_absent_lf_parent_preserves_plain_decoy
+        test_dir_is_case_insensitive_preserves_lf_names
+        # QA v13 regressions (issue #5)
+        test_unpack_force_lf_symlink_chain_archive_guard
+        test_unpack_force_rejects_empty_destination
+        test_fix_auto_skips_lf_candidate_preserves_plain_sibling
+        # QA v14 regressions (issue #5)
+        test_unpack_force_refuses_readlink_failure_and_unresolved_symlink
+        test_fix_auto_literal_basename_ignores_wildcards_with_lf
     )
 
     # Run specific test or all tests

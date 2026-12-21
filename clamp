@@ -57,6 +57,49 @@ PLAN_CUR=()
 PLAN_AMBIGUOUS=()
 # Entries left in a source folder by the last merge (name collisions)
 MERGE_COLLISIONS=0
+
+# Legacy per-project directories whose entries are named after the encoded
+# project path ($CLAUDE_DIR/<dir>/<encoded>), as older tools and scripts
+# such as claude-mv expect them. Move, fix, pack, unpack, remove and info
+# handle such entries when they exist; --prune never looks inside them.
+EXTRA_DIRS=("file-history" "todos" "shell-snapshots" "debug")
+# Directories where Claude Code keys entries by session ID (the name of a
+# <id>.jsonl transcript): file-history/<id>/, todos/<id>.json,
+# todos/<id>-agent-*.json, tasks/<id>/, debug/<id>.txt, session-env/<id>/.
+# shell-snapshots/snapshot-*.sh files are global and are never touched.
+SESSION_CONTEXT_DIRS=("file-history" "todos" "tasks" "debug" "session-env")
+# Planned legacy entry migrations of a move or fix (parallel arrays): the
+# extra directory, source and destination entry names, and where each
+# source currently is while the plan is applied (its name or a staging name).
+# EXTRA_KIND is "root" or "nested" (the history plan pair it follows).
+EXTRA_BASE=()
+EXTRA_KIND=()
+EXTRA_SRC=()
+EXTRA_DST=()
+EXTRA_CUR=()
+# Filled by collect_session_context / collect_legacy_extras: entries
+# relative to $CLAUDE_DIR (e.g. todos/<id>.json, debug/<encoded>)
+CONTEXT_ENTRIES=()
+LEGACY_ENTRIES=()
+# Remove plan (validate_remove): context of sessions no other history
+# folder references, the number of shared sessions kept, legacy entries
+REMOVE_CONTEXT=()
+REMOVE_CONTEXT_KEPT=0
+REMOVE_EXTRAS=()
+# Pack plan (validate_pack)
+PACK_CONTEXT=()
+PACK_EXTRAS=()
+# Context entries created by unpack (absolute paths), removed on rollback
+UNPACK_CREATED=()
+# Context parent directories created by unpack (outermost first); rollback
+# removes them with rmdir only, after UNPACK_CREATED, never recursively
+UNPACK_CREATED_PARENTS=()
+# Set by check_root_owner: a live project that shares the root encoded name
+ROOT_COMPETITOR=""
+# Counted by restore_archived_context
+CONTEXT_RESTORE_NEW=0
+CONTEXT_RESTORE_KEPT=0
+LEGACY_RESTORE=()
 SOURCE_ABS=""
 DEST_ABS=""
 # Set by validate_move when --parents has to create the destination's
@@ -68,6 +111,11 @@ NEW_ENCODED=""
 # Additional state for pack/unpack operations
 TEMP_DIR=""
 ARCHIVE_PATH=""
+UNPACK_SNAPSHOT=""
+UNPACK_ARCHIVE_SIZE=""
+UNPACK_ARCHIVE_IDS=""
+UNPACK_UNSAFE_CONTEXT=""
+UNPACK_PREPARED=false
 HISTORY_MODIFIED=false
 
 # Options
@@ -181,6 +229,13 @@ What gets migrated:
   - ~/.claude/projects/[encoded-path]/ (session JSONL files, with anchored path rewriting)
   - ~/.claude/history.jsonl (path references updated)
   - .claude/ settings and CLAUDE.md files (within project)
+  - Legacy ~/.claude/{file-history,todos,shell-snapshots,debug}/[encoded-path]
+    entries (renamed or merged on move/fix, packed, restored, removed)
+  - Session-linked context keyed by session ID (file-history/<id>/, todos/<id>*.json,
+    tasks/<id>/, debug/<id>.txt, session-env/<id>/): stays linked on move/fix,
+    is packed and restored (existing entries kept), and is deleted by --remove
+    only for sessions no other project folder references
+  - Global shell-snapshots/snapshot-*.sh files are never touched
   Uses \$CLAUDE_CONFIG_DIR instead of ~/.claude when it is set.
 EOF
 }
@@ -244,9 +299,31 @@ path_dirname() {
     printf '%s\n' "$parent"
 }
 
+# Set REPLY to the parent directory of $1 without stripping trailing newlines.
+# Preserves "/" and Windows drive roots like "C:/".
+parent_dir_exact() {
+    local p="$1"
+    while [[ "$p" == */ && "$p" != "/" && "$p" != [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; do
+        p="${p%/}"
+    done
+    if [[ "$p" == "/" || "$p" == [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; then
+        REPLY="$p"
+    elif [[ "$p" == */* ]]; then
+        REPLY="${p%/*}"
+        if [[ -z "$REPLY" ]]; then
+            REPLY="/"
+        elif [[ "$REPLY" == [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]: ]]; then
+            REPLY="$REPLY/"
+        fi
+    else
+        REPLY="."
+    fi
+}
+
 get_absolute_path() {
     local resolved
-    resolved=$(resolve_absolute_path "$1") || return 1
+    resolved=$(resolve_absolute_path "$1" && printf x) || return 1
+    resolved="${resolved%$'\nx'}"
     if [[ "$PATH_ENCODING" == windows ]]; then
         resolved=$(windows_path "$resolved") || return 1
     fi
@@ -312,24 +389,40 @@ resolve_absolute_path() {
     if [[ -d "$path" ]]; then
         (cd -- "$path" && filesystem_pwd)
     elif [[ -f "$path" ]]; then
-        local dir base resolved_dir
-        dir=$(path_dirname "$path") || return 1
-        base=$(basename -- "$path") || return 1
-        resolved_dir=$(cd -- "$dir" && filesystem_pwd) || return 1
-        printf '%s/%s\n' "${resolved_dir%/}" "$base"
+        local dir resolved_dir
+        parent_dir_exact "$path"
+        dir="$REPLY"
+        if resolved_dir=$(cd -- "$dir" && filesystem_pwd && printf x); then
+            resolved_dir="${resolved_dir%$'\nx'}"
+        else
+            return 1
+        fi
+        printf '%s/%s\n' "${resolved_dir%/}" "${path##*/}"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
-        local parent base resolved_parent candidate
-        parent=$(path_dirname "$path") || return 1
-        base=$(basename -- "$path") || return 1
-        if [[ "$parent" == "$path" ]]; then
-            printf '%s\n' "$path"
+        local p="$path" parent base resolved_parent candidate
+        while [[ "$p" == */ && "$p" != "/" && "$p" != [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; do
+            p="${p%/}"
+        done
+        parent_dir_exact "$p"
+        parent="$REPLY"
+        base="${p##*/}"
+        if [[ "$parent" == "$p" ]]; then
+            printf '%s\n' "$p"
             return
         fi
         if [[ -d "$parent" ]]; then
-            resolved_parent=$(cd -- "$parent" && filesystem_pwd) || return 1
+            if resolved_parent=$(cd -- "$parent" && filesystem_pwd && printf x); then
+                resolved_parent="${resolved_parent%$'\nx'}"
+            else
+                return 1
+            fi
         else
-            resolved_parent=$(resolve_absolute_path "$parent") || return 1
+            if resolved_parent=$(resolve_absolute_path "$parent" && printf x); then
+                resolved_parent="${resolved_parent%$'\nx'}"
+            else
+                return 1
+            fi
         fi
         if [[ -z "$resolved_parent" || -z "$base" ]]; then
             return 1
@@ -340,7 +433,8 @@ resolve_absolute_path() {
             if [[ "$resolved_parent" == */ ]]; then
                 candidate="$resolved_parent"
             else
-                candidate=$(path_dirname "$resolved_parent") || return 1
+                parent_dir_exact "$resolved_parent"
+                candidate="$REPLY"
             fi
         elif [[ "$resolved_parent" == */ ]]; then
             candidate="$resolved_parent$base"
@@ -360,6 +454,21 @@ is_absolute_path() {
     local path="$1"
     [[ "$path" == /* ]] ||
         [[ "$PATH_ENCODING" == windows && "$path" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:[/\\] ]]
+}
+
+# Reject a literal newline in a project path (raw operand, or PWD when the
+# operand is relative). Line-oriented history.jsonl and shell path helpers
+# cannot round-trip newlines in project paths safely.
+reject_newline_path() {
+    local label="$1" path="$2"
+    if [[ "$path" == *$'\n'* ]]; then
+        log_error "$label cannot contain a newline character"
+        exit 1
+    fi
+    if [[ -n "$path" ]] && ! is_absolute_path "$path" && [[ "$PWD" == *$'\n'* ]]; then
+        log_error "$label resolves inside a working directory containing a newline character"
+        exit 1
+    fi
 }
 
 # Serialize a string as the inside of a JSON string literal. Claude Code
@@ -517,6 +626,22 @@ transcript_targets_exist() {
     }
 }
 
+# Create (or reuse an already pre-created) temporary directory for transcript
+# backups. Derives the parent from canonical TEMP_DIR without command
+# substitution so trailing newlines in the physical parent directory survive.
+create_transcript_backup_dir() {
+    if [[ -n "$TRANSCRIPT_BACKUP_DIR" && -d "$TRANSCRIPT_BACKUP_DIR" ]]; then
+        return 0
+    fi
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        parent_dir_exact "$TEMP_DIR"
+        TRANSCRIPT_BACKUP_DIR=$(TMPDIR="$REPLY" mktemp -d) || return 1
+    else
+        TRANSCRIPT_BACKUP_DIR=$(mktemp -d) || return 1
+    fi
+    [[ -n "$TRANSCRIPT_BACKUP_DIR" && -d "$TRANSCRIPT_BACKUP_DIR" ]]
+}
+
 # The plan has already been applied, so walk its destination folders.
 # A root whose encoding stayed the same can still contain stale paths.
 rewrite_paths_in_session_jsonls() {
@@ -534,7 +659,7 @@ rewrite_paths_in_session_jsonls() {
 
     # Bash 3.2 treats an empty array expansion as unbound under set -u.
     [[ ${#folders[@]} -gt 0 ]] || return 0
-    TRANSCRIPT_BACKUP_DIR=$(mktemp -d)
+    create_transcript_backup_dir || return 1
     marker="__clamp_${TRANSCRIPT_BACKUP_DIR##*/}_"
     find "${folders[@]}" -type f -name '*.jsonl' -print0 > "$TRANSCRIPT_BACKUP_DIR/files"
 
@@ -566,8 +691,9 @@ rewrite_paths_in_session_jsonls() {
 
         relative="${file#"$PROJECTS_DIR"/}"
         backup="$TRANSCRIPT_BACKUP_DIR/originals/$relative"
-        mkdir -p "$(dirname -- "$backup")"
-        cp -p "$file" "$backup"
+        parent_dir_exact "$backup"
+        mkdir -p -- "$REPLY"
+        cp -p -- "$file" "$backup"
         TRANSCRIPT_BACKUPS+=("$relative")
         log_verbose "Updating session transcript: $file"
         sed_in_place "$file" -f "$TRANSCRIPT_BACKUP_DIR/match.sed" -f "$TRANSCRIPT_BACKUP_DIR/replace.sed"
@@ -579,7 +705,7 @@ restore_transcript_backups() {
     for ((i = ${#TRANSCRIPT_BACKUPS[@]} - 1; i >= 0; i--)); do
         relative="${TRANSCRIPT_BACKUPS[$i]}"
         target="$PROJECTS_DIR/$relative"
-        if ! cp -p "$TRANSCRIPT_BACKUP_DIR/originals/$relative" "$target"; then
+        if ! cp -p -- "$TRANSCRIPT_BACKUP_DIR/originals/$relative" "$target"; then
             log_error "Rollback: could not restore session transcript $target"
             ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
         fi
@@ -623,13 +749,20 @@ log_verbose() {
 # directories (e.g. the root first, then a .claude-worktrees path).
 folder_cwds() {
     local folder="$1"
-    local f
+    local f files=()
     for f in "$folder"/*.jsonl; do
-        if [[ ! -f "$f" ]]; then
-            continue
+        if [[ -f "$f" ]]; then
+            files+=("$f")
         fi
-        json_field_values cwd < "$f"
-    done | from_history_form | sort -u
+    done
+    if [[ ${#files[@]} -eq 0 ]]; then
+        return 0
+    fi
+    # One grep per batch of files instead of one per file (a folder can hold
+    # thousands of transcripts); -h keeps file names out and each file is
+    # still matched on its own. Same pattern and decoding as json_field_values.
+    { printf '%s\0' "${files[@]}" | xargs -0 grep -ohE "\"cwd\":\"([^\"\\\\]|\\\\.)*\"" 2>/dev/null || true; } | \
+        sed -e 's/^"cwd":"//' -e 's/"$//' | from_history_form | sort -u
 }
 
 # Check whether an encoded history folder belongs to a project nested inside
@@ -676,16 +809,16 @@ path_is_or_under() {
         return 0
     fi
     if [[ -e "$root" ]]; then
-        local cur="$p" parent
+        local cur="$p"
         while true; do
             if [[ -e "$cur" && "$cur" -ef "$root" ]]; then
                 return 0
             fi
-            parent=$(path_dirname "$cur")
-            if [[ "$parent" == "$cur" ]]; then
+            parent_dir_exact "$cur"
+            if [[ "$REPLY" == "$cur" ]]; then
                 break
             fi
-            cur="$parent"
+            cur="$REPLY"
         done
     fi
     return 1
@@ -1012,6 +1145,817 @@ apply_history_plan() {
     done
 }
 
+# ----------------------------------------------------------------------------
+# Additional context directories (session-linked and legacy encoded-path)
+# ----------------------------------------------------------------------------
+
+SAFE_NAME_CHARS='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+
+# Succeed if $1 is a safe session ID or context entry name: it starts with a
+# letter or digit and holds only letters, digits, ".", "_" and "-". It can
+# never be empty, ".", "..", or contain a slash or a glob character.
+valid_context_name() {
+    local re="^[$SAFE_NAME_CHARS][$SAFE_NAME_CHARS._-]*\$"
+    [[ "$1" =~ $re ]]
+}
+
+# Succeed if $1 looks like an encoded project path (letters, digits, "-")
+valid_encoded_name() {
+    local re="^[$SAFE_NAME_CHARS-]+\$"
+    [[ "$1" =~ $re ]]
+}
+
+# Print the session IDs of the <id>.jsonl transcripts directly inside the
+# given history folders, sorted and unique. Unsafe names are skipped.
+session_ids_in() {
+    local folder f id
+    for folder in "$@"; do
+        [[ -d "$folder" && ! -L "$folder" ]] || continue
+        for f in "$folder"/*.jsonl; do
+            # Only a regular transcript is evidence: a directory or a
+            # (dangling) symlink named <id>.jsonl never claims context
+            [[ -f "$f" && ! -L "$f" ]] || continue
+            id="${f##*/}"
+            id="${id%.jsonl}"
+            if valid_context_name "$id"; then
+                printf '%s\n' "$id"
+            else
+                log_verbose "Ignoring unsafe session ID: $id" >&2
+            fi
+        done
+    done | sort -u
+}
+
+# Print the session ID that entry $2 of session-linked directory $1 belongs
+# to, or nothing if the name does not follow Claude Code's layout
+context_entry_session() {
+    local sub="$1" name="$2" id=""
+    case "$sub" in
+        file-history|tasks|session-env) id="$name" ;;
+        todos)
+            case "$name" in
+                *-agent-*.json) id="${name%%-agent-*}" ;;
+                *.json) id="${name%.json}" ;;
+            esac
+            ;;
+        debug)
+            case "$name" in
+                *.txt) id="${name%.txt}" ;;
+            esac
+            ;;
+    esac
+    if [[ -n "$id" ]] && valid_context_name "$id"; then
+        printf '%s\n' "$id"
+    fi
+}
+
+# Fill CONTEXT_ENTRIES with the existing session-linked entries of the
+# session IDs in $1 (one per line). Symlinked entries and symlinked context
+# directories are skipped with a warning: nothing is copied or deleted
+# through a symlink.
+collect_session_context() {
+    local ids="$1" sub base id candidate
+    CONTEXT_ENTRIES=()
+    [[ -n "$ids" ]] || return 0
+    for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        base="$CLAUDE_DIR/$sub"
+        if [[ -L "$base" ]]; then
+            log_warn "Skipping symlinked context directory: $base"
+            continue
+        fi
+        [[ -d "$base" ]] || continue
+        while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            case "$sub" in
+                todos) set -- "$base/$id.json" "$base/$id"-agent-*.json ;;
+                debug) set -- "$base/$id.txt" ;;
+                *) set -- "$base/$id" ;;
+            esac
+            for candidate in "$@"; do
+                [[ -e "$candidate" || -L "$candidate" ]] || continue
+                if [[ -L "$candidate" ]]; then
+                    log_warn "Skipping symlinked session context: $candidate"
+                    continue
+                fi
+                CONTEXT_ENTRIES+=("$sub/${candidate##*/}")
+            done
+        done <<< "$ids"
+    done
+}
+
+# Fill LEGACY_ENTRIES with the existing legacy entries named $1 in
+# EXTRA_DIRS. Symlinked entries or directories are skipped with a warning.
+collect_legacy_extras() {
+    local encoded="$1" extra base
+    LEGACY_ENTRIES=()
+    valid_encoded_name "$encoded" || return 0
+    for extra in "${EXTRA_DIRS[@]}"; do
+        base="$CLAUDE_DIR/$extra"
+        [[ -e "$base/$encoded" || -L "$base/$encoded" ]] || continue
+        if [[ -L "$base" || -L "$base/$encoded" ]]; then
+            log_warn "Skipping symlinked legacy context entry: $base/$encoded"
+            continue
+        fi
+        LEGACY_ENTRIES+=("$extra/$encoded")
+    done
+}
+
+# Print the number of distinct sessions the given context entries belong to
+context_session_count() {
+    local rel
+    for rel in "$@"; do
+        context_entry_session "${rel%%/*}" "${rel#*/}"
+    done | sort -u | wc -l | tr -d ' '
+}
+
+# Succeed if session ID $1 is referenced by a history folder other than
+# $2 (a <id>.jsonl transcript or an <id>/ subagent folder in it). This is a
+# retention check, so it stays conservative: any node with that name keeps
+# the context. Every direct child folder counts, including names that start
+# with one or two dots.
+session_id_shared() {
+    local id="$1" own="$2" folder
+    for folder in "$PROJECTS_DIR"/*/ "$PROJECTS_DIR"/.[!.]*/ "$PROJECTS_DIR"/..?*/; do
+        folder="${folder%/}"
+        [[ -d "$folder" ]] || continue
+        if [[ "${folder##*/}" == "$own" ]]; then
+            continue
+        fi
+        if [[ -e "$PROJECTS_DIR/$own" && "$folder" -ef "$PROJECTS_DIR/$own" ]]; then
+            continue
+        fi
+        if [[ -e "$folder/$id.jsonl" || -L "$folder/$id.jsonl" || -e "$folder/$id" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Succeed if path $1 is a symlink or a directory that contains one
+contains_symlink() {
+    local found
+    [[ -L "$1" ]] && return 0
+    [[ -d "$1" ]] || return 1
+    found=$(find "$1" -type l -print 2>/dev/null) || true
+    [[ -n "$found" ]]
+}
+
+# Succeed if two project paths are the same project: equal strings, or
+# existing paths that are one directory (case aliases on APFS)
+same_project_path() {
+    [[ -n "$1" && -n "$2" ]] || return 1
+    [[ "$1" == "$2" ]] && return 0
+    [[ -e "$1" && -e "$2" && "$1" -ef "$2" ]]
+}
+
+# Succeed if encoded names $1 and $2 address the same stored data: the
+# same history folder (same_history_folder), or one existing legacy entry
+# in any of EXTRA_DIRS. A case-insensitive filesystem makes -a-Proj-api and
+# -a-proj-api one entry even when no history folder exists; on a
+# case-sensitive filesystem they stay distinct (no case folding).
+same_encoded_entry() {
+    local extra a b
+    same_history_folder "$1" "$2" && return 0
+    for extra in "${EXTRA_DIRS[@]}"; do
+        a="$CLAUDE_DIR/$extra/$1"
+        b="$CLAUDE_DIR/$extra/$2"
+        if [[ -e "$a" && -e "$b" && "$a" -ef "$b" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Print the first live project other than $2 (and the optional $3) whose
+# path encodes to root folder name $1, and fail if there is none. Evidence
+# is the same as in is_child_history_folder: project paths in history.jsonl
+# and session cwd values in $PROJECTS_DIR/$1. A path is live if it is a
+# directory or listed in history.jsonl; stale cwd values of vanished paths
+# never compete. Paths that are $2 or $3 by name or filesystem identity
+# never compete, so a same-encoding rename (my_app -> my-app, $3 = the fix
+# or move destination) is not ambiguous. Any further argument is one more
+# exact path (by name or filesystem identity) that never competes; paths
+# merely beneath it still do.
+root_competing_owner() {
+    local name="$1" self="$2" other="${3:-}" projects path exempt skip
+    shift 2
+    [[ $# -gt 0 ]] && shift
+    projects=$(_extract_history_projects)
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        # POSIX encoding keeps the length; skip the subshell for the rest
+        if [[ "$PATH_ENCODING" != windows && ${#path} -ne ${#name} ]]; then
+            continue
+        fi
+        same_encoded_entry "$(encode_path "$path")" "$name" || continue
+        if same_project_path "$path" "$self" || same_project_path "$path" "$other"; then
+            continue
+        fi
+        skip=false
+        for exempt in "$@"; do
+            if same_project_path "$path" "$exempt"; then
+                skip=true
+                break
+            fi
+        done
+        [[ "$skip" == false ]] || continue
+        if [[ -d "$path" ]] || _list_has "$projects" "$path"; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
+    return 1
+}
+
+# Succeed if anything exists at encoded name $1: the history folder or a
+# legacy entry in one of EXTRA_DIRS
+encoded_name_has_data() {
+    local name="$1" extra
+    if [[ -e "$PROJECTS_DIR/$name" || -L "$PROJECTS_DIR/$name" ]]; then
+        return 0
+    fi
+    for extra in "${EXTRA_DIRS[@]}"; do
+        if [[ -e "$CLAUDE_DIR/$extra/$name" || -L "$CLAUDE_DIR/$extra/$name" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Fail when the history folder or legacy entries at root encoded name $1
+# may belong to a live project other than $2 ($3: a destination that never
+# competes). The encoded format is lossy: /a/proj/api and /a/proj-api share
+# one name. ROOT_COMPETITOR is set to that project.
+check_root_owner() {
+    local name="$1" self="$2" other="${3:-}"
+    ROOT_COMPETITOR=""
+    encoded_name_has_data "$name" || return 0
+    ROOT_COMPETITOR=$(root_competing_owner "$name" "$self" "$other") || true
+    [[ -z "$ROOT_COMPETITOR" ]]
+}
+
+# Explain a check_root_owner refusal; nothing has been written yet
+report_root_ambiguous() {
+    local name="$1" self="$2"
+    log_error "Encoded name $name is shared by $self and the live project $ROOT_COMPETITOR (same encoded name)."
+    log_error "Its history folder and legacy context entries cannot be attributed to one of them. Separate them by hand first."
+    log_error "Refusing to continue: nothing was changed"
+}
+
+# Print the total size in KB of the given paths (relative to $CLAUDE_DIR)
+context_size_kb() {
+    local total=0 kb rel
+    for rel in "$@"; do
+        kb=$(du -sk "$CLAUDE_DIR/$rel" 2>/dev/null | cut -f1) || kb=0
+        total=$((total + ${kb:-0}))
+    done
+    echo "$total"
+}
+
+human_kb() {
+    local kb="$1"
+    if [[ $kb -ge 1048576 ]]; then
+        echo "$((kb / 1048576))G"
+    elif [[ $kb -ge 1024 ]]; then
+        echo "$((kb / 1024))M"
+    else
+        echo "${kb}K"
+    fi
+}
+
+# Print "<dir>: N item(s), SIZE" for every session-linked directory that
+# holds some of the given entries (relative to $CLAUDE_DIR)
+print_context_summary() {
+    local indent="$1" sub rel
+    shift
+    local matched
+    for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        matched=()
+        for rel in "$@"; do
+            if [[ "$rel" == "$sub"/* ]]; then
+                matched+=("$rel")
+            fi
+        done
+        if [[ ${#matched[@]} -gt 0 ]]; then
+            echo "$indent$sub: ${#matched[@]} item(s), $(human_kb "$(context_size_kb "${matched[@]}")")"
+        fi
+    done
+}
+
+# Print legacy entries (relative to $CLAUDE_DIR), one per line with size
+print_legacy_entries() {
+    local indent="$1" rel slash
+    shift
+    for rel in "$@"; do
+        slash=""
+        if [[ -d "$CLAUDE_DIR/$rel" ]]; then
+            slash="/"
+        fi
+        echo "$indent$rel$slash ($(human_kb "$(context_size_kb "$rel")"))"
+    done
+}
+
+# For move and fix previews: session-linked context needs no change because
+# session IDs survive a move, so only report how much stays linked. $1 is
+# the old root folder name, $2 the heading; $3 = blank adds an empty line.
+print_context_stays_linked() {
+    local folders=("$PROJECTS_DIR/$1") i ids
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        folders+=("$PROJECTS_DIR/${PLAN_SRC[$i]}")
+    done
+    ids=$(session_ids_in "${folders[@]}")
+    collect_session_context "$ids"
+    if [[ ${#CONTEXT_ENTRIES[@]} -eq 0 ]]; then
+        return 0
+    fi
+    echo "$2"
+    echo "  ${#CONTEXT_ENTRIES[@]} item(s) for $(context_session_count "${CONTEXT_ENTRIES[@]}") session(s) stay linked (keyed by session ID, not by path)"
+    if [[ "${3:-}" == blank ]]; then
+        echo ""
+    fi
+}
+
+# Plan the legacy entry migrations of a move or fix after
+# build_history_plan: the root pair (old -> new encoded name) and every
+# planned nested pair, in every EXTRA_DIRS directory where the source entry
+# exists. Nested entries move only with a confirmed nested history folder.
+build_extra_plan() {
+    local old_encoded="$1" new_encoded="$2"
+    local srcs=() dsts=() kinds=() i extra base
+    EXTRA_BASE=()
+    EXTRA_KIND=()
+    EXTRA_SRC=()
+    EXTRA_DST=()
+    EXTRA_CUR=()
+    if [[ "$old_encoded" == "$new_encoded" ]]; then
+        return 0
+    fi
+    srcs+=("$old_encoded")
+    dsts+=("$new_encoded")
+    kinds+=(root)
+    for ((i = 0; i < ${#PLAN_SRC[@]}; i++)); do
+        if [[ "${PLAN_KIND[$i]}" == "nested" ]]; then
+            srcs+=("${PLAN_SRC[$i]}")
+            dsts+=("${PLAN_DST[$i]}")
+            kinds+=(nested)
+        fi
+    done
+    for extra in "${EXTRA_DIRS[@]}"; do
+        base="$CLAUDE_DIR/$extra"
+        for ((i = 0; i < ${#srcs[@]}; i++)); do
+            if [[ -e "$base/${srcs[$i]}" || -L "$base/${srcs[$i]}" ]]; then
+                EXTRA_BASE+=("$extra")
+                EXTRA_KIND+=("${kinds[$i]}")
+                EXTRA_SRC+=("${srcs[$i]}")
+                EXTRA_DST+=("${dsts[$i]}")
+            fi
+        done
+    done
+}
+
+# Succeed if name $3 in extra directory $2 is a planned legacy source
+# ($1 = src) or destination ($1 = dst): equal names or the same entry
+extra_plan_has() {
+    local field="$1" extra="$2" name="$3" i other dir
+    dir="$CLAUDE_DIR/$extra"
+    for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
+        if [[ "${EXTRA_BASE[$i]}" != "$extra" ]]; then
+            continue
+        fi
+        if [[ "$field" == src ]]; then
+            other="${EXTRA_SRC[$i]}"
+        else
+            other="${EXTRA_DST[$i]}"
+        fi
+        if [[ "$other" == "$name" ]]; then
+            return 0
+        fi
+        if [[ -e "$dir/$other" && -e "$dir/$name" && "$dir/$other" -ef "$dir/$name" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Succeed if planned legacy migration $1 merges into an entry that stays
+extra_will_merge() {
+    local i="$1"
+    [[ -e "$CLAUDE_DIR/${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}" ]] && \
+        ! extra_plan_has src "${EXTRA_BASE[$i]}" "${EXTRA_DST[$i]}"
+}
+
+# Print path $1 (at or under $2) remapped under $3: lexically, or through
+# the filesystem identity of an existing $2 (case aliases on APFS). Fails
+# if $1 is not strictly under $2.
+remap_project_path() {
+    local p="$1" old="${2%/}" new="${3%/}" rel="" cur parent
+    if [[ "$p" == "$old"/* ]]; then
+        printf '%s\n' "$new/${p#"$old"/}"
+        return 0
+    fi
+    [[ -e "$old" ]] || return 1
+    cur="$p"
+    while ! [[ -e "$cur" && "$cur" -ef "$old" ]]; do
+        parent_dir_exact "$cur"
+        parent="$REPLY"
+        [[ "$parent" != "$cur" ]] || return 1
+        rel="${cur##*/}${rel:+/$rel}"
+        cur="$parent"
+    done
+    [[ -n "$rel" ]] || return 1
+    printf '%s\n' "$new/$rel"
+}
+
+# Print the exact project paths behind legacy pair $1 of a move or fix from
+# $2 to $3, one per line, as source/destination pairs. The root pair is
+# $2 -> $3. A nested pair follows a confirmed nested history folder: its
+# candidates are the evidence paths (session cwd values and history.jsonl
+# projects) strictly under $2 that encode to the folder's name. Current
+# evidence (indexed in history.jsonl or a directory on disk) wins; only
+# without it do the remaining cwd values count (a manual mv removed the
+# source), so an obsolete cwd never widens the exemption. The chosen
+# candidates must name one project (equal or the same directory, at the
+# source or the remapped destination, e.g. APFS case aliases) and each
+# remapped path under $3 must encode to the pair's destination name.
+# Fails otherwise: no candidate, an unmappable one or two projects.
+extra_pair_paths() {
+    local i="$1" old_path="$2" new_path="$3" name projects path mapped k
+    local current="" fallback="" chosen
+    local src=() dst=()
+    if [[ "${EXTRA_KIND[$i]}" == root ]]; then
+        printf '%s\n' "$old_path" "$new_path"
+        return 0
+    fi
+    name="${EXTRA_SRC[$i]}"
+    projects=$(_extract_history_projects)
+    while IFS= read -r path; do
+        if [[ -z "$path" ]] || ! same_history_folder "$(encode_path "$path")" "$name"; then
+            continue
+        fi
+        path_is_or_under "$path" "$old_path" || continue
+        if same_project_path "$path" "$old_path"; then
+            continue
+        fi
+        if _list_has "$projects" "$path" || [[ -d "$path" ]]; then
+            current="${current}${current:+$'\n'}${path}"
+        else
+            fallback="${fallback}${fallback:+$'\n'}${path}"
+        fi
+    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
+    chosen="${current:-$fallback}"
+    [[ -n "$chosen" ]] || return 1
+    while IFS= read -r path; do
+        mapped=$(remap_project_path "$path" "$old_path" "$new_path") || return 1
+        same_encoded_entry "$(encode_path "$mapped")" "${EXTRA_DST[$i]}" || return 1
+        src+=("$path")
+        dst+=("$mapped")
+    done <<< "$chosen"
+    for ((k = 1; k < ${#src[@]}; k++)); do
+        if ! same_project_path "${src[$k]}" "${src[0]}" && ! same_project_path "${dst[$k]}" "${dst[0]}"; then
+            return 1
+        fi
+    done
+    for ((k = 0; k < ${#src[@]}; k++)); do
+        printf '%s\n' "${src[$k]}" "${dst[$k]}"
+    done
+}
+
+# Refuse the legacy plan before anything is changed: symlinked directories,
+# sources or destinations, aliased endpoints, collisions that are not
+# directory-into-directory merges (a file and a directory, or two files),
+# and merges into a destination entry that another live project owns.
+# $1 and $2 are the old and new project paths of the move or fix. For a
+# merge into an entry that stays, only the exact paths of that pair
+# (extra_pair_paths) are exempt: any other live project with the
+# destination's encoded name competes, also one inside the old or new
+# tree (a sibling such as dest/api-service of dest/api/service, or an
+# unmigrated child proj/api of proj -> proj-api). A pair whose paths cannot
+# be established is refused. A destination that is itself a planned source
+# is staged away first and is not merged into.
+validate_extra_plan() {
+    local old_path="${1:-}" new_path="${2:-}"
+    local i base src dst owner pair_paths checked="" key
+    local exempt=()
+    for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        src="$base/${EXTRA_SRC[$i]}"
+        dst="$base/${EXTRA_DST[$i]}"
+        if [[ -L "$base" ]]; then
+            log_error "Context directory is a symlink, refusing to write through it: $base"
+            return 1
+        fi
+        if [[ -L "$src" ]]; then
+            log_error "Legacy context entry is a symlink, refusing to migrate it: $src"
+            return 1
+        fi
+        if [[ -L "$dst" ]]; then
+            log_error "Destination legacy context entry is a symlink, refusing to write through it: $dst"
+            return 1
+        fi
+        if [[ -e "$dst" && "$src" -ef "$dst" ]]; then
+            log_error "Source and destination legacy context entries are the same: $src"
+            return 1
+        fi
+        if extra_will_merge "$i" && [[ ! -d "$src" || ! -d "$dst" ]]; then
+            log_error "Legacy context entry collides with an existing entry and both are not directories: $src -> $dst"
+            log_error "Refusing to migrate: nothing was changed"
+            return 1
+        fi
+        # One owner check per pair (it covers every directory)
+        key="${EXTRA_SRC[$i]}/${EXTRA_DST[$i]}"
+        if [[ -n "$old_path" ]] && extra_will_merge "$i" && ! _list_has "$checked" "$key"; then
+            checked="${checked}${checked:+$'\n'}${key}"
+            if ! pair_paths=$(extra_pair_paths "$i" "$old_path" "$new_path"); then
+                log_error "Cannot attribute legacy context entry $src to an exact project path under $old_path."
+                log_error "Merging it into $dst could mix the data of two projects. Separate them by hand first."
+                log_error "Refusing to migrate: nothing was changed"
+                return 1
+            fi
+            exempt=()
+            while IFS= read -r owner; do
+                exempt+=("$owner")
+            done <<< "$pair_paths"
+            if owner=$(root_competing_owner "${EXTRA_DST[$i]}" "${exempt[@]}"); then
+                log_error "Destination legacy context entry $dst belongs to the live project $owner (same encoded name)."
+                log_error "Merging into it would mix the data of two projects. Separate them by hand first."
+                log_error "Refusing to migrate: nothing was changed"
+                return 1
+            fi
+        fi
+    done
+}
+
+# Print the planned legacy migrations (for previews)
+print_extra_plan() {
+    local indent="$1" i slash
+    for ((i = 0; i < ${#EXTRA_SRC[@]}; i++)); do
+        slash=""
+        if [[ -d "$CLAUDE_DIR/${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}" ]]; then
+            slash="/"
+        fi
+        echo "$indent${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}$slash"
+        if extra_will_merge "$i"; then
+            echo "$indent  → ${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}$slash (exists, contents will be merged)"
+        else
+            echo "$indent  → ${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}$slash"
+        fi
+    done
+}
+
+# Apply the legacy plan like apply_history_plan: sources that are another
+# pair's destination in the same directory are staged first (phase A), then
+# every entry is renamed or merged (phase B). Every mv is journaled and
+# merges defer their rmdir, so rollback restores everything.
+apply_extra_plan() {
+    local i n stage k base src dst
+    local needs_stage=()
+    n=${#EXTRA_SRC[@]}
+    EXTRA_CUR=()
+    for ((i = 0; i < n; i++)); do
+        EXTRA_CUR+=("${EXTRA_SRC[$i]}")
+        if extra_plan_has dst "${EXTRA_BASE[$i]}" "${EXTRA_SRC[$i]}"; then
+            needs_stage+=(true)
+        else
+            needs_stage+=(false)
+        fi
+    done
+
+    for ((i = 0; i < n; i++)); do
+        if [[ "${needs_stage[$i]}" != true ]]; then
+            continue
+        fi
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        stage=".clamp-stage-$$-$i"
+        k=0
+        while [[ -e "$base/$stage" || -L "$base/$stage" ]]; do
+            k=$((k + 1))
+            stage=".clamp-stage-$$-$i-$k"
+        done
+        journal_mv "$base/${EXTRA_SRC[$i]}" "$base/$stage"
+        EXTRA_CUR[i]="$stage"
+        log_verbose "Staged ${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]} as $stage"
+    done
+
+    for ((i = 0; i < n; i++)); do
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        src="$base/${EXTRA_CUR[$i]}"
+        dst="$base/${EXTRA_DST[$i]}"
+        if [[ -L "$dst" ]]; then
+            log_error "Destination legacy context entry is a symlink, refusing to write through it: $dst"
+            return 1
+        fi
+        if [[ -d "$dst" && -d "$src" && ! -L "$src" ]]; then
+            log_info "Destination exists, merging contents: ${EXTRA_BASE[$i]}/${EXTRA_DST[$i]}"
+            MERGE_COLLISIONS=0
+            _merge_dir_contents "$src" "$dst"
+            if [[ $MERGE_COLLISIONS -gt 0 ]]; then
+                log_warn "Legacy entry not empty after merge ($MERGE_COLLISIONS colliding entries kept): $src"
+            else
+                log_success "Merged legacy context entry: ${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}"
+            fi
+            continue
+        fi
+        if [[ -e "$dst" ]]; then
+            log_error "Destination legacy context entry already exists: $dst"
+            return 1
+        fi
+        journal_mv "$src" "$dst"
+        log_success "Moved legacy context entry: ${EXTRA_BASE[$i]}/${EXTRA_SRC[$i]}"
+    done
+}
+
+# Commit step for the legacy plan: a staged entry that still holds
+# colliding files gets its original name back, or a conflict name
+commit_extra_plan() {
+    local i base stage orig target k
+    for ((i = 0; i < ${#EXTRA_CUR[@]}; i++)); do
+        base="$CLAUDE_DIR/${EXTRA_BASE[$i]}"
+        stage="${EXTRA_CUR[$i]}"
+        orig="${EXTRA_SRC[$i]}"
+        if [[ "$stage" == "$orig" ]] || [[ ! -e "$base/$stage" && ! -L "$base/$stage" ]]; then
+            continue
+        fi
+        target="$orig"
+        k=0
+        if [[ -e "$base/$target" || -L "$base/$target" ]]; then
+            target=".clamp-conflict-$$-$i"
+            while [[ -e "$base/$target" || -L "$base/$target" ]]; do
+                k=$((k + 1))
+                target=".clamp-conflict-$$-$i-$k"
+            done
+        fi
+        if mv "$base/$stage" "$base/$target" 2>/dev/null; then
+            log_warn "Colliding entries of ${EXTRA_BASE[$i]}/$orig kept in $base/$target"
+        else
+            log_warn "Colliding entries of ${EXTRA_BASE[$i]}/$orig kept in $base/$stage"
+        fi
+    done
+    EXTRA_CUR=()
+}
+
+# Delete context entries (relative to $CLAUDE_DIR), never through a symlink
+delete_context_entries() {
+    local rel path
+    for rel in "$@"; do
+        path="$CLAUDE_DIR/$rel"
+        if [[ -L "$path" ]]; then
+            log_warn "Skipping symlinked context entry: $path"
+            continue
+        fi
+        if [[ -e "$path" ]]; then
+            rm -rf -- "$path"
+        fi
+    done
+}
+
+# mkdir -p for a context parent directory during unpack. Every directory
+# this creates is recorded in UNPACK_CREATED_PARENTS (outermost first), so a
+# rollback can rmdir exactly those and no pre-existing directory.
+mkdir_tracked_parent() {
+    local dir="$1" cur missing=() i
+    cur="$dir"
+    while [[ ! -e "$cur" && ! -L "$cur" ]]; do
+        missing=("$cur" ${missing[@]+"${missing[@]}"})
+        parent_dir_exact "$cur"
+        [[ "$REPLY" == "$cur" ]] && break
+        cur="$REPLY"
+    done
+    mkdir -p "$dir"
+    for ((i = 0; i < ${#missing[@]}; i++)); do
+        UNPACK_CREATED_PARENTS+=("${missing[$i]}")
+    done
+}
+
+# Restore session-linked context and legacy entries from an archive
+# extracted to $1. Only $2 = true writes; otherwise this counts what would
+# happen (dry run). $3 lists the archive's session IDs: only entries of
+# those sessions in known context directories are restored. $4 lists the
+# entries with a non-regular, non-directory archive record at or under
+# them (archive_unsafe_context_entries): they are refused like symlinks,
+# entries that contain a symlink and symlinked target directories. An
+# existing entry is always kept, never overwritten.
+restore_archived_context() {
+    local root="$1" apply="$2" ids="$3" unsafe="${4:-}"
+    local sc_root ed_root sub dir base extra_dir entry name id target extra top
+    local special="Not restoring archive entry that is or contains a link or special file"
+    local restore_context=true restore_legacy=true
+    CONTEXT_RESTORE_NEW=0
+    CONTEXT_RESTORE_KEPT=0
+    LEGACY_RESTORE=()
+    sc_root=$(exact_child_path "$root" "session-context" 2>/dev/null || true)
+    ed_root=$(exact_child_path "$root" "extra-dirs" 2>/dev/null || true)
+    # The top-level members themselves must be real directories: a symlinked
+    # root would make every descendant check run on files outside the
+    # extracted archive. Exact directory-entry lookup ignores Unicode or case
+    # aliases on case-insensitive filesystems (e.g. U+017F "ſession-context").
+    for top in session-context extra-dirs; do
+        local top_path="$sc_root"
+        if [[ "$top" == extra-dirs ]]; then
+            top_path="$ed_root"
+        fi
+        if [[ -z "$top_path" ]]; then
+            if [[ "$top" == session-context ]]; then
+                restore_context=false
+            else
+                restore_legacy=false
+            fi
+            continue
+        fi
+        if [[ -L "$top_path" ]] || [[ -e "$top_path" && ! -d "$top_path" ]]; then
+            log_warn "Not restoring archive member that is a symlink or not a directory: $top"
+            if [[ "$top" == session-context ]]; then
+                restore_context=false
+            else
+                restore_legacy=false
+            fi
+        elif _list_has "$unsafe" "$top"; then
+            log_warn "$special: $top"
+            if [[ "$top" == session-context ]]; then
+                restore_context=false
+            else
+                restore_legacy=false
+            fi
+        fi
+    done
+    for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
+        [[ "$restore_context" == true ]] || break
+        dir=$(exact_child_path "$sc_root" "$sub" 2>/dev/null || true)
+        [[ -n "$dir" && -d "$dir" && ! -L "$dir" ]] || continue
+        if _list_has "$unsafe" "session-context/$sub"; then
+            log_warn "$special: session-context/$sub"
+            continue
+        fi
+        base="$CLAUDE_DIR/$sub"
+        if [[ -L "$base" ]] || [[ -e "$base" && ! -d "$base" ]]; then
+            log_warn "Context directory is a symlink or not a directory, not restoring into it: $base"
+            continue
+        fi
+        for entry in "$dir"/* "$dir"/.[!.]*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            name="${entry##*/}"
+            id=$(context_entry_session "$sub" "$name")
+            if [[ -z "$id" ]] || ! valid_context_name "$name" || ! _list_has "$ids" "$id"; then
+                log_warn "Not restoring unexpected archive entry: session-context/$sub/$name"
+                continue
+            fi
+            if contains_symlink "$entry"; then
+                log_warn "Not restoring archive entry that is or contains a symlink: session-context/$sub/$name"
+                continue
+            fi
+            if _list_has "$unsafe" "session-context/$sub/$name"; then
+                log_warn "$special: session-context/$sub/$name"
+                continue
+            fi
+            target="$base/$name"
+            if [[ -e "$target" || -L "$target" ]]; then
+                log_warn "Session context already exists, kept: $target"
+                CONTEXT_RESTORE_KEPT=$((CONTEXT_RESTORE_KEPT + 1))
+                continue
+            fi
+            CONTEXT_RESTORE_NEW=$((CONTEXT_RESTORE_NEW + 1))
+            if [[ "$apply" == true ]]; then
+                mkdir_tracked_parent "$base"
+                UNPACK_CREATED+=("$target")
+                cp -Rp "$entry" "$target"
+            fi
+        done
+    done
+
+    if [[ "$restore_legacy" != true ]] || ! valid_encoded_name "$OLD_ENCODED" || ! valid_encoded_name "$NEW_ENCODED"; then
+        return 0
+    fi
+    for extra in "${EXTRA_DIRS[@]}"; do
+        extra_dir=$(exact_child_path "$ed_root" "$extra" 2>/dev/null || true)
+        [[ -n "$extra_dir" && -d "$extra_dir" && ! -L "$extra_dir" ]] || continue
+        entry=$(exact_child_path "$extra_dir" "$OLD_ENCODED" 2>/dev/null || true)
+        [[ -n "$entry" ]] || continue
+        base="$CLAUDE_DIR/$extra"
+        target="$base/$NEW_ENCODED"
+        if contains_symlink "$entry"; then
+            log_warn "Not restoring archive entry that is or contains a symlink: extra-dirs/$extra/$OLD_ENCODED"
+            continue
+        fi
+        if _list_has "$unsafe" "extra-dirs/$extra" || _list_has "$unsafe" "extra-dirs/$extra/$OLD_ENCODED"; then
+            log_warn "$special: extra-dirs/$extra/$OLD_ENCODED"
+            continue
+        fi
+        if [[ -L "$base" ]] || [[ -e "$base" && ! -d "$base" ]]; then
+            log_warn "Context directory is a symlink or not a directory, not restoring into it: $base"
+            continue
+        fi
+        if [[ -e "$target" || -L "$target" ]]; then
+            log_warn "Legacy context entry already exists, kept: $target"
+            continue
+        fi
+        LEGACY_RESTORE+=("$extra/$NEW_ENCODED")
+        if [[ "$apply" == true ]]; then
+            mkdir_tracked_parent "$base"
+            UNPACK_CREATED+=("$target")
+            cp -Rp "$entry" "$target"
+        fi
+    done
+}
+
 # Commit a migration once history.jsonl is updated. From here on it is not
 # rolled back: the journal and backup reference are cleared, directories
 # emptied by merges are removed (deepest first; one that still holds a
@@ -1031,6 +1975,7 @@ commit_history_plan() {
         rmdir "${DEFERRED_RMDIRS[$i]}" 2>/dev/null || true
     done
     DEFERRED_RMDIRS=()
+    commit_extra_plan
 
     for ((i = 0; i < ${#PLAN_CUR[@]}; i++)); do
         stage="${PLAN_CUR[$i]}"
@@ -1091,15 +2036,19 @@ cleanup() {
     local exit_code=$?
     local keep_transcript_backups=false
 
-    # Always clean up temp directory if it exists
+    # Always clean up temp directory and immutable unpack snapshot if present
     if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
         rm -rf "$TEMP_DIR"
         log_verbose "Cleaned up temp directory: $TEMP_DIR"
     fi
+    if [[ -n "$UNPACK_SNAPSHOT" && -f "$UNPACK_SNAPSHOT" ]]; then
+        rm -f "$UNPACK_SNAPSHOT"
+        UNPACK_SNAPSHOT=""
+    fi
 
     # Only perform rollback if an operation actually started modifying state
     local has_state_to_rollback=false
-    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 ]]; then
+    if [[ -n "$BACKUP_FILE" || "$PROJECT_FOLDER_MOVED" == true || "$HISTORY_FOLDER_MOVED" == true || "$HISTORY_MODIFIED" == true || ${#RB_OP[@]} -gt 0 || ${#TRANSCRIPT_BACKUPS[@]} -gt 0 || ${#UNPACK_CREATED[@]} -gt 0 || ${#UNPACK_CREATED_PARENTS[@]} -gt 0 ]]; then
         has_state_to_rollback=true
     fi
 
@@ -1142,6 +2091,23 @@ cleanup() {
                     rm -rf "$PROJECTS_DIR/$NEW_ENCODED"
                     log_info "Removed partially created session folder"
                 fi
+
+                # Remove context entries restored so far (never existing ones)
+                local i
+                for ((i = ${#UNPACK_CREATED[@]} - 1; i >= 0; i--)); do
+                    rm -rf -- "${UNPACK_CREATED[$i]}"
+                done
+                if [[ ${#UNPACK_CREATED[@]} -gt 0 ]]; then
+                    log_info "Removed restored context entries"
+                fi
+                # Then the context parents this unpack created, innermost
+                # first, with rmdir only: a directory that is not empty
+                # (something else wrote into it) stays
+                for ((i = ${#UNPACK_CREATED_PARENTS[@]} - 1; i >= 0; i--)); do
+                    if ! rmdir -- "${UNPACK_CREATED_PARENTS[$i]}" 2>/dev/null; then
+                        log_warn "Kept context directory that is not empty: ${UNPACK_CREATED_PARENTS[$i]}"
+                    fi
+                done
                 ;;
             # remove and pack operations don't need additional rollback beyond history.jsonl
         esac
@@ -1189,8 +2155,8 @@ parse_args() {
                 ;;
             --from)
                 shift
-                if [[ $# -eq 0 ]]; then
-                    log_error "--from requires a path argument"
+                if [[ $# -eq 0 || -z "$1" ]]; then
+                    log_error "--from requires a non-empty path argument"
                     exit 1
                 fi
                 if [[ -z "$1" ]]; then
@@ -1203,8 +2169,8 @@ parse_args() {
                 ;;
             --to)
                 shift
-                if [[ $# -eq 0 ]]; then
-                    log_error "--to requires a path argument"
+                if [[ $# -eq 0 || -z "$1" ]]; then
+                    log_error "--to requires a non-empty path argument"
                     exit 1
                 fi
                 if [[ -z "$1" ]]; then
@@ -1333,6 +2299,17 @@ parse_args() {
         esac
     done
 
+    # Reject newlines in project path operands before windows_path or
+    # downstream path helpers can strip a trailing newline.
+    [[ -n "$FIX_FROM" ]] && reject_newline_path "--from path" "$FIX_FROM"
+    [[ -n "$FIX_TO" ]] && reject_newline_path "--to path" "$FIX_TO"
+    if [[ "$OPERATION" != "unpack" && -n "${ARG1:-}" ]]; then
+        reject_newline_path "Project path" "$ARG1"
+    fi
+    if [[ ( "$OPERATION" == "move" || "$OPERATION" == "unpack" || "$OPERATION" == "fix" ) && -n "${ARG2:-}" ]]; then
+        reject_newline_path "Destination path" "$ARG2"
+    fi
+
     if [[ "$PATH_ENCODING" == windows ]]; then
         ARG1=$(windows_path "${ARG1:-}")
         ARG2=$(windows_path "${ARG2:-}")
@@ -1346,7 +2323,7 @@ parse_args() {
             log_error "Cannot combine --here with --$OPERATION"
             exit 1
         fi
-        if [[ "$arg1_set" == false ]]; then
+        if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
             log_error "Source path required with --here"
             echo "Usage: clamp --here <source>"
             exit 1
@@ -1361,12 +2338,12 @@ parse_args() {
     # Validate argument count based on operation
     case "$OPERATION" in
         move)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Source path required"
                 echo "Use --help for usage information"
                 exit 1
             fi
-            if [[ "$arg2_set" == false ]]; then
+            if [[ "$arg2_set" == false || -z "$ARG2" ]]; then
                 log_error "Destination path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -1375,7 +2352,7 @@ parse_args() {
             DESTINATION="$ARG2"
             ;;
         remove)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Project path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -1387,7 +2364,7 @@ parse_args() {
             SOURCE="$ARG1"
             ;;
         pack)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Project path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -1395,16 +2372,20 @@ parse_args() {
             SOURCE="$ARG1"
             # Archive path is optional, default generated in validate
             if [[ "$arg2_set" == true ]]; then
+                if [[ -z "$ARG2" ]]; then
+                    log_error "Archive path cannot be empty"
+                    exit 1
+                fi
                 ARCHIVE_PATH="$ARG2"
             fi
             ;;
         unpack)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Archive path required"
                 echo "Use --help for usage information"
                 exit 1
             fi
-            if [[ "$arg2_set" == false ]]; then
+            if [[ "$arg2_set" == false || -z "$ARG2" ]]; then
                 log_error "Destination path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -1428,6 +2409,10 @@ parse_args() {
                     log_error "Give the new path either as an argument or with --to, not both"
                     exit 1
                 fi
+                if [[ -z "$ARG1" ]]; then
+                    log_error "Project path cannot be empty"
+                    exit 1
+                fi
                 FIX_TO="$ARG1"
                 fix_to_set=true
             fi
@@ -1443,7 +2428,7 @@ parse_args() {
             # No arguments required
             ;;
         info)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Project path required"
                 echo "Usage: clamp --info <project-path>"
                 exit 1
@@ -1455,6 +2440,8 @@ parse_args() {
 
 # Validate source project exists and resolve paths
 validate_source_project() {
+    reject_newline_path "Source path" "$SOURCE"
+
     # Check if source is a symlink
     if [[ -L "$SOURCE" ]]; then
         log_warn "Source is a symlink. Will use the symlink path, not its target."
@@ -1503,6 +2490,7 @@ validate_source_project() {
 # Validate inputs for move operation
 validate_move() {
     validate_source_project
+    reject_newline_path "Destination path" "$DESTINATION"
 
     # Handle mv-like behavior: if destination is an existing directory, move INTO it
     if [[ -d "$DESTINATION" ]]; then
@@ -1558,6 +2546,12 @@ validate_move() {
     log_verbose "Old encoded path: $OLD_ENCODED"
     log_verbose "New encoded path: $NEW_ENCODED"
 
+    # The root folder and legacy entries must belong to this project alone
+    if ! check_root_owner "$OLD_ENCODED" "$SOURCE_ABS" "$DEST_ABS"; then
+        report_root_ambiguous "$OLD_ENCODED" "$SOURCE_ABS"
+        exit 1
+    fi
+
     # Check for history folder (warn if not found)
     if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         log_warn "No Claude history found for this project"
@@ -1571,16 +2565,55 @@ validate_move() {
     if ! validate_history_plan; then
         exit 1
     fi
+    build_extra_plan "$OLD_ENCODED" "$NEW_ENCODED"
+    if ! validate_extra_plan "$SOURCE_ABS" "$DEST_ABS"; then
+        exit 1
+    fi
 }
 
 # Validate inputs for remove operation
 validate_remove() {
     validate_source_project
 
+    # Never delete a history folder or legacy entries another live project
+    # may own (same encoded name)
+    if ! check_root_owner "$OLD_ENCODED" "$SOURCE_ABS"; then
+        report_root_ambiguous "$OLD_ENCODED" "$SOURCE_ABS"
+        exit 1
+    fi
+
     # Check for history folder (warn if not found)
     if [[ ! -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         log_warn "No Claude history found for this project"
         log_warn "Looking for: $PROJECTS_DIR/$OLD_ENCODED"
+    fi
+    plan_remove_context
+}
+
+# Plan which context entries --remove deletes: session-linked entries of
+# the project's sessions that no other history folder references (a shared
+# session keeps its context), plus the project's legacy entries
+plan_remove_context() {
+    local ids id unshared=""
+    REMOVE_CONTEXT=()
+    REMOVE_CONTEXT_KEPT=0
+    REMOVE_EXTRAS=()
+    ids=$(session_ids_in "$PROJECTS_DIR/$OLD_ENCODED")
+    while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        if session_id_shared "$id" "$OLD_ENCODED"; then
+            REMOVE_CONTEXT_KEPT=$((REMOVE_CONTEXT_KEPT + 1))
+        else
+            unshared="${unshared}${unshared:+$'\n'}$id"
+        fi
+    done <<< "$ids"
+    collect_session_context "$unshared"
+    if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
+        REMOVE_CONTEXT=("${CONTEXT_ENTRIES[@]}")
+    fi
+    collect_legacy_extras "$OLD_ENCODED"
+    if [[ ${#LEGACY_ENTRIES[@]} -gt 0 ]]; then
+        REMOVE_EXTRAS=("${LEGACY_ENTRIES[@]}")
     fi
 }
 
@@ -1590,9 +2623,15 @@ validate_pack() {
 
     # Generate default archive path if not provided
     if [[ -z "$ARCHIVE_PATH" ]]; then
-        local project_name
+        local project_name cwd
         project_name=$(basename -- "$SOURCE_ABS")
-        ARCHIVE_PATH="$(pwd)/${project_name}.claudepack"
+        if cwd=$(filesystem_pwd && printf x); then
+            cwd="${cwd%$'\nx'}"
+        else
+            log_error "Failed to determine current working directory"
+            exit 1
+        fi
+        ARCHIVE_PATH="${cwd%/}/${project_name}.claudepack"
     fi
 
     # Ensure archive path has .claudepack extension
@@ -1602,13 +2641,20 @@ validate_pack() {
 
     # Resolve archive path
     local archive_parent
-    archive_parent=$(path_dirname "$ARCHIVE_PATH")
+    parent_dir_exact "$ARCHIVE_PATH"
+    archive_parent="$REPLY"
     if [[ ! -d "$archive_parent" ]]; then
         log_error "Archive parent directory does not exist: $archive_parent"
         printf '%s\n' "Create it first with: mkdir -p $(shell_quote_path "$archive_parent")"
         exit 1
     fi
-    if ! ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH") || ! is_absolute_path "$ARCHIVE_PATH"; then
+    if ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH" && printf x); then
+        ARCHIVE_PATH="${ARCHIVE_PATH%$'\nx'}"
+    else
+        log_error "Failed to resolve archive path: $ARCHIVE_PATH"
+        exit 1
+    fi
+    if ! is_absolute_path "$ARCHIVE_PATH"; then
         log_error "Failed to resolve archive path"
         exit 1
     fi
@@ -1627,6 +2673,34 @@ validate_pack() {
         log_warn "Looking for: $PROJECTS_DIR/$OLD_ENCODED"
         echo "The project will be packed but without session history."
     fi
+
+    # Never export a history folder or legacy entries another live project
+    # may own (same encoded name)
+    if ! check_root_owner "$OLD_ENCODED" "$SOURCE_ABS"; then
+        report_root_ambiguous "$OLD_ENCODED" "$SOURCE_ABS"
+        exit 1
+    fi
+
+    # Session-linked context of the project's sessions and legacy entries.
+    # Entries that contain a symlink are dropped from the plan here, so the
+    # preview counts what the archive will hold (execute_pack rechecks).
+    local rel
+    collect_session_context "$(session_ids_in "$PROJECTS_DIR/$OLD_ENCODED")"
+    for rel in ${CONTEXT_ENTRIES[@]+"${CONTEXT_ENTRIES[@]}"}; do
+        if contains_symlink "$CLAUDE_DIR/$rel"; then
+            log_warn "Skipping session context that contains a symlink: $CLAUDE_DIR/$rel"
+            continue
+        fi
+        PACK_CONTEXT+=("$rel")
+    done
+    collect_legacy_extras "$OLD_ENCODED"
+    for rel in ${LEGACY_ENTRIES[@]+"${LEGACY_ENTRIES[@]}"}; do
+        if contains_symlink "$CLAUDE_DIR/$rel"; then
+            log_warn "Skipping legacy context entry that contains a symlink: $CLAUDE_DIR/$rel"
+            continue
+        fi
+        PACK_EXTRAS+=("$rel")
+    done
 }
 
 # GNU tar treats drive-letter archive paths as remote otherwise.
@@ -1637,29 +2711,595 @@ archive_tar() {
     esac
 }
 
+# Print "$1/$2" if and only if directory $1 contains a direct entry whose
+# exact basename equals $2 (never matching case or Unicode aliases on APFS).
+exact_child_path() {
+    local dir="$1" want="$2" cand
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    for cand in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [[ -e "$cand" || -L "$cand" ]] || continue
+        if [[ "${cand##*/}" == "$want" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Resolve $1 to a physical absolute path (following symlinks on the final
+# component and all existing ancestors) for destructive --force guards.
+resolve_physical_path() {
+    local p="$1" depth=0 dir phys_dir base link
+    while [[ -L "$p" && $depth -lt 40 ]]; do
+        if link=$(readlink -n "$p" && printf x); then
+            link="${link%x}"
+        else
+            return 1
+        fi
+        if [[ "$link" == /* ]]; then
+            p="$link"
+        else
+            parent_dir_exact "$p"
+            dir="$REPLY"
+            if [[ -d "$dir" ]] && phys_dir=$(cd -P "$dir" 2>/dev/null && pwd -P && printf x); then
+                dir="${phys_dir%$'\nx'}"
+            fi
+            p="${dir%/}/$link"
+        fi
+        depth=$((depth + 1))
+    done
+    # Reject a symlink remaining at the depth limit (loop or >40 hops)
+    if [[ -L "$p" ]]; then
+        return 1
+    fi
+    if [[ -d "$p" ]]; then
+        (cd -P "$p" 2>/dev/null && pwd -P) || return 1
+        return 0
+    fi
+    parent_dir_exact "$p"
+    dir="$REPLY"
+    base="${p##*/}"
+    if [[ -d "$dir" ]]; then
+        if dir=$(cd -P "$dir" 2>/dev/null && pwd -P && printf x); then
+            dir="${dir%$'\nx'}"
+        else
+            return 1
+        fi
+        printf '%s/%s\n' "${dir%/}" "$base"
+        return 0
+    fi
+    return 1
+}
+
+# Succeed if archive ($1 lexical abs, $2 physical abs) sits inside existing
+# target $3 (checked against both lexical and physical target paths).
+archive_inside_target() {
+    local archive_abs="$1" archive_phys="$2" target="$3" target_phys=""
+    [[ -e "$target" || -L "$target" ]] || return 1
+    if target_phys=$(resolve_physical_path "$target" && printf x); then
+        target_phys="${target_phys%$'\nx'}"
+    else
+        target_phys=""
+    fi
+    path_is_or_under "$archive_abs" "$target" || \
+        path_is_or_under "$archive_phys" "$target" || \
+        { [[ -n "$target_phys" ]] && path_is_or_under "$archive_abs" "$target_phys"; } || \
+        { [[ -n "$target_phys" ]] && path_is_or_under "$archive_phys" "$target_phys"; }
+}
+
+# Shared predicate: will execute_unpack replace $PROJECTS_DIR/$NEW_ENCODED?
+unpack_will_replace_sessions() {
+    local sdir
+    sdir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
+    [[ -n "$sdir" && -d "$sdir" && ! -L "$sdir" ]] && [[ -n "$(ls -A "$sdir" 2>/dev/null)" ]]
+}
+
+# Print raw member paths from gzipped tar archive $1 without bsdtar's
+# Unicode NFD normalization of PAX path= records (needed so NFC vs NFD pairs
+# under sessions/, session-context/ or extra-dirs/ remain distinct during
+# collision detection). Skips extended headers and macOS AppleDouble metadata.
+archive_raw_member_paths() {
+    local archive="$1"
+    command -v perl >/dev/null 2>&1 || return 1
+    command -v gzip >/dev/null 2>&1 || return 1
+    gzip -dc "$archive" 2>/dev/null | perl -e '
+        use strict;
+        use warnings;
+        binmode(STDIN);
+        binmode(STDOUT);
+        my ($pax_path, $pax_size, $gnu_name);
+        my $read_exact = sub {
+            my ($want) = @_;
+            my $out = "";
+            while (length($out) < $want) {
+                my $r = read(STDIN, my $buf, $want - length($out));
+                last if !$r;
+                $out .= $buf;
+            }
+            return $out;
+        };
+        my $drain = sub {
+            my ($rem) = @_;
+            while ($rem > 0) {
+                my $chunk = $rem > 65536 ? 65536 : $rem;
+                my $r = read(STDIN, my $buf, $chunk);
+                last if !$r;
+                $rem -= $r;
+            }
+        };
+        my $done = 0;
+        while (1) {
+            my $hdr = $read_exact->(512);
+            last if length($hdr) < 512;
+            if ($done) { next; }
+            if ($hdr eq ("\0" x 512)) { $done = 1; next; }
+            my $name = substr($hdr, 0, 100); $name =~ s/\0.*//s;
+            my $size_field = substr($hdr, 124, 12);
+            my $size = 0;
+            if ((ord(substr($size_field, 0, 1)) & 0x80) != 0) {
+                for my $b (unpack("C*", substr($size_field, 1))) { $size = $size * 256 + $b; }
+            } else {
+                $size_field =~ s/[\0 ]//g;
+                $size = length($size_field) ? oct($size_field) : 0;
+            }
+            my $type = substr($hdr, 156, 1);
+            my $magic = substr($hdr, 257, 6);
+            my $prefix = "";
+            if ($magic =~ /^ustar/) {
+                $prefix = substr($hdr, 345, 155); $prefix =~ s/\0.*//s;
+            }
+            my $pad = (512 - ($size % 512)) % 512;
+            if ($type eq "x" || $type eq "L") {
+                my $data = $read_exact->($size);
+                $drain->($pad) if $pad > 0;
+                if ($type eq "x") {
+                    my $pos = 0;
+                    while ($pos < length($data)) {
+                        my $sp = index($data, " ", $pos);
+                        last if $sp < 0;
+                        my $rlen = substr($data, $pos, $sp - $pos);
+                        last if $rlen !~ /^\d+$/ || $rlen <= 0;
+                        my $rec = substr($data, $sp + 1, $rlen - ($sp - $pos) - 1);
+                        $rec =~ s/\n\z//;
+                        if ($rec =~ /^path=(.*)\z/s) { $pax_path = $1; }
+                        elsif ($rec =~ /^size=(\d+)\z/) { $pax_size = int($1); }
+                        $pos += $rlen;
+                    }
+                } else {
+                    $data =~ s/\0.*\z//s;
+                    $gnu_name = $data;
+                }
+                next;
+            }
+            if ($type eq "g" || $type eq "K") {
+                $drain->($size + $pad);
+                next;
+            }
+            my $full = defined($pax_path) ? $pax_path : defined($gnu_name) ? $gnu_name : ($prefix ne "" ? "$prefix/$name" : $name);
+            my $eff_size = ($type eq "1" || $type eq "2") ? 0 : (defined($pax_size) ? $pax_size : $size);
+            my $eff_pad = (512 - ($eff_size % 512)) % 512;
+            undef $pax_path; undef $pax_size; undef $gnu_name;
+            my $skip = 0;
+            my $base = $full; $base =~ s{.*/}{};
+            if ($base =~ /^\._/ && ($type eq "0" || $type eq "\0") && $eff_size >= 4) {
+                my $sig = $read_exact->(4);
+                $drain->($eff_size - 4 + $eff_pad);
+                $skip = 1 if $sig eq "\x00\x05\x16\x07";
+            } else {
+                $drain->($eff_size + $eff_pad);
+            }
+            next if $skip;
+            $full =~ s/\\/\\\\/g;
+            $full =~ s/\r/\\r/g;
+            $full =~ s/\n/\\n/g;
+            print "$full\n";
+        }
+    '
+}
+
+# Succeed if directory $1 lies on a case-insensitive filesystem. With $2 =
+# probe, $1 must be a writable directory of our own: a marker file is
+# created, looked up with its case changed and removed. Otherwise nothing
+# is written: the nearest existing directory is used, and one of its
+# entries with an ASCII letter (or else its own name) is looked up with
+# the ASCII case of every letter toggled; the two names must be one file
+# (-ef), neither may be a symlink, and pairs that both appear in readdir
+# (hard links on a case-sensitive filesystem) are skipped as ambiguous.
+dir_is_case_insensitive() {
+    local dir="$1" mode="${2:-}" cur parent entry name toggled result=1
+    if [[ "$mode" == probe ]]; then
+        : > "$dir/.clamp-ci-a" || return 1
+        if [[ -e "$dir/.clamp-ci-A" && "$dir/.clamp-ci-a" -ef "$dir/.clamp-ci-A" ]]; then
+            result=0
+        fi
+        rm -f "$dir/.clamp-ci-a"
+        return $result
+    fi
+    cur="$dir"
+    while [[ "$cur" == */ && "$cur" != "/" && "$cur" != [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; do
+        cur="${cur%/}"
+    done
+    while [[ ! -d "$cur" ]]; do
+        parent_dir_exact "$cur"
+        parent="$REPLY"
+        [[ -n "$parent" && "$parent" != "$cur" ]] || return 1
+        cur="$parent"
+    done
+    for entry in "$cur"/* "$cur"/.[!.]* "$cur"/..?*; do
+        [[ -e "$entry" && ! -L "$entry" ]] || continue
+        name="${entry##*/}"
+        [[ "$name" == *[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]* ]] || continue
+        toggled=$(printf '%s:' "$name" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
+        toggled="${toggled%:}"
+        if [[ -e "${cur%/}/$toggled" && ! -L "${cur%/}/$toggled" && "$entry" -ef "${cur%/}/$toggled" ]]; then
+            if exact_child_path "$cur" "$toggled" >/dev/null; then
+                continue
+            fi
+            return 0
+        fi
+        return 1
+    done
+    name="${cur##*/}"
+    parent_dir_exact "$cur"
+    parent="$REPLY"
+    if [[ -n "$name" && "$name" == *[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]* && ! -L "$cur" && "$parent" != "$cur" ]]; then
+        toggled=$(printf '%s:' "$name" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
+        toggled="${toggled%:}"
+        if [[ -e "${parent%/}/$toggled" && ! -L "${parent%/}/$toggled" && "$cur" -ef "${parent%/}/$toggled" ]]; then
+            if exact_child_path "$parent" "$toggled" >/dev/null; then
+                return 1
+            fi
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Succeed if listing $1 contains any non-ASCII path outside project/.
+# When $2 is 1 (e.g. escaped tar -tzf output), a literal backslash also counts.
+_listing_has_non_ascii_non_project() {
+    local listing="$1" check_bs="${2:-0}"
+    LC_ALL=C awk -v check_bs="$check_bs" '{
+            p = $0
+            sub(/^(\/|\.\/)+/, "", p)
+            split(p, a, "/")
+            if (a[1] == "" || a[1] == "project") next
+            if (p ~ /[^ -~]/ || (check_bs && p ~ /\\/)) f = 1
+        }
+        END { exit !f }' <<< "$listing"
+}
+
+# Succeed if the extracted archive in $1 contains any path outside project/
+# with a non-ASCII byte (0x80-0xFF), using NUL-delimited traversal so
+# newlines in filenames and materialized AppleDouble sidecars are inspected.
+_extracted_has_non_ascii_non_project() {
+    local dir="$1" bytes
+    bytes=$(cd "$dir" && \
+        find . -mindepth 1 \( -path ./project -o -path './project/*' \) -prune -o -print0 | \
+        LC_ALL=C tr -d '\000-\177' | wc -c | tr -d ' ') || return 0
+    [[ "${bytes:-0}" -gt 0 ]]
+}
+
+# Succeed if either the temporary extraction filesystem or a destination
+# directory ($PROJECTS_DIR / $CLAUDE_DIR) is case-insensitive.
+unpack_fs_is_case_insensitive() {
+    local probe result=1
+    probe=$(mktemp -d)
+    if dir_is_case_insensitive "$probe" probe; then
+        result=0
+    fi
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ $result -ne 0 ]] && \
+        { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
+        result=0
+    fi
+    return $result
+}
+
+# Count distinct normalized paths and directory prefixes outside project/ in
+# a newline-separated archive listing ($1).
+_count_unique_non_project_paths() {
+    local listing="$1" cr=$'\r'
+    LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
+        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$listing" | \
+        LC_ALL=C awk '
+            $0 == "" || $0 == "." { next }
+            {
+                n = split($0, part, "/")
+                if (n == 0 || part[1] == "project") next
+                pref = ""
+                for (i = 1; i <= n; i++) {
+                    if (part[i] == "") continue
+                    pref = (pref == "") ? part[i] : pref "/" part[i]
+                    if (!(pref in seen)) {
+                        seen[pref] = 1
+                        count++
+                    }
+                }
+            }
+            END { print count + 0 }'
+}
+
+# Refuse, before anything is written, an archive whose sessions/,
+# session-context/ or extra-dirs/ members collide when extracted or copied
+# to a case-insensitive filesystem (a pack made on a case-sensitive one may
+# hold sessions/<id>.jsonl and sessions/<ID>.jsonl, or a hard link
+# Sessions/<id>.jsonl beside the regular sessions/<id>.jsonl). Every member
+# path and each of its directory prefixes is compared, ASCII case folded,
+# after normalizing "./", "//", "/./", a leading "/" and a trailing "/";
+# identical spellings never collide. Canonical lowercase root and known
+# context subdirectory names are pre-seeded so a capitalized member such as
+# Session-Context/ is refused even without a lowercase twin. Nothing is
+# checked when both the extraction and the destination filesystem are
+# case-sensitive. Optional $1 overrides the archive path (snapshot) and
+# optional $2 supplies a pre-read plain listing (tar -tzf) to avoid
+# decompressing the archive twice.
+check_archive_case_collisions() {
+    local archive="${1:-${UNPACK_SNAPSHOT:-$ARCHIVE_PATH}}"
+    local listing="${2-}" have_listing=false
+    if [[ $# -ge 2 ]]; then
+        have_listing=true
+    fi
+    local collision p1 p2 cr=$'\r'
+    unpack_fs_is_case_insensitive || return 0
+
+    if [[ "$have_listing" == false ]]; then
+        listing=$(LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null) || listing=""
+    fi
+
+    # Only the plain listing (exact member names) is needed. awk reads to
+    # the end, so no writer is killed by SIGPIPE under pipefail.
+    collision=$(LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
+            -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$listing" | \
+        LC_ALL=C awk '
+            BEGIN {
+                seen["sessions"] = "sessions"
+                seen["session-context"] = "session-context"
+                seen["extra-dirs"] = "extra-dirs"
+                seen["session-context/file-history"] = "session-context/file-history"
+                seen["session-context/todos"] = "session-context/todos"
+                seen["session-context/tasks"] = "session-context/tasks"
+                seen["session-context/debug"] = "session-context/debug"
+                seen["session-context/session-env"] = "session-context/session-env"
+                seen["extra-dirs/file-history"] = "extra-dirs/file-history"
+                seen["extra-dirs/todos"] = "extra-dirs/todos"
+                seen["extra-dirs/shell-snapshots"] = "extra-dirs/shell-snapshots"
+                seen["extra-dirs/debug"] = "extra-dirs/debug"
+            }
+            found { next }
+            {
+                n = split($0, part, "/")
+                if (n == 0) next
+                top = tolower(part[1])
+                if (top != "sessions" && top != "session-context" && top != "extra-dirs") next
+                pref = ""
+                for (i = 1; i <= n; i++) {
+                    pref = (i == 1) ? part[1] : pref "/" part[i]
+                    lo = tolower(pref)
+                    if ((lo in seen) && seen[lo] != pref) {
+                        found = 1
+                        first = seen[lo]
+                        second = pref
+                        next
+                    }
+                    seen[lo] = pref
+                }
+            }
+            END { if (found) { print first; print second } }') || true
+    [[ -n "$collision" ]] || return 0
+    { IFS= read -r p1; IFS= read -r p2; } <<< "$collision"
+    log_error "Archive contains paths that collide on a case-insensitive filesystem: $p1 and $p2"
+    log_error "Refusing to unpack: nothing was changed"
+    exit 1
+}
+
+# Copy ARCHIVE_PATH to a private snapshot, validate, classify and extract it
+# exactly once so preview, confirmation and execute all share identical bytes,
+# session IDs and link/special-file refusals.
+prepare_unpack_snapshot() {
+    local names types raw_names raw_ok=false pairs="" pairs_ok=false dup_ctx
+    local non_ad_names_count raw_count archive_unique archive_unique_names archive_unique_raw
+    local extracted_count project_dir sessions_dir snap_phys temp_phys cr=$'\r'
+
+    UNPACK_PREPARED=false
+    UNPACK_ARCHIVE_IDS=""
+    UNPACK_UNSAFE_CONTEXT=""
+    UNPACK_ARCHIVE_SIZE=""
+    if [[ -n "$UNPACK_SNAPSHOT" && -f "$UNPACK_SNAPSHOT" ]]; then
+        rm -f "$UNPACK_SNAPSHOT"
+        UNPACK_SNAPSHOT=""
+    fi
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        rm -rf "$TEMP_DIR"
+        TEMP_DIR=""
+    fi
+
+    UNPACK_SNAPSHOT=$(mktemp)
+    if snap_phys=$(resolve_physical_path "$UNPACK_SNAPSHOT" && printf x); then
+        snap_phys="${snap_phys%$'\nx'}"
+    else
+        snap_phys=""
+    fi
+    if [[ -n "$snap_phys" && -f "$snap_phys" && "$snap_phys" -ef "$UNPACK_SNAPSHOT" ]]; then
+        UNPACK_SNAPSHOT="$snap_phys"
+    fi
+    if ! cp "$ARCHIVE_PATH" "$UNPACK_SNAPSHOT"; then
+        log_error "Failed to read archive file: $ARCHIVE_PATH"
+        exit 1
+    fi
+    UNPACK_ARCHIVE_SIZE=$(du -h "$UNPACK_SNAPSHOT" 2>/dev/null | cut -f1)
+
+    names=$(LC_ALL=C archive_tar -tzf "$UNPACK_SNAPSHOT" 2>/dev/null) || {
+        log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
+        exit 1
+    }
+    local clean_names
+    clean_names=$(LC_ALL=C sed "s/$cr\$//" <<< "$names")
+    if ! LC_ALL=C grep -qE '^(\./)?manifest\.json$' <<< "$clean_names"; then
+        log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
+        exit 1
+    fi
+
+    check_archive_case_collisions "$UNPACK_SNAPSHOT" "$names"
+
+    if types=$(LC_ALL=C archive_tar -tvzf "$UNPACK_SNAPSHOT" 2>/dev/null) && \
+        pairs=$(_pair_archive_listings "$names" "$types"); then
+        pairs_ok=true
+    fi
+
+    if raw_names=$(archive_raw_member_paths "$UNPACK_SNAPSHOT") && [[ -n "$raw_names" ]]; then
+        non_ad_names_count=$(LC_ALL=C awk 'length($0) > 0 && !(/(^|\/)\._[^\/]+$/) { c++ } END { print c + 0 }' <<< "$clean_names")
+        raw_count=$(LC_ALL=C awk 'length($0) > 0 { c++ } END { print c + 0 }' <<< "$raw_names")
+        if [[ "$raw_count" -ge "$non_ad_names_count" ]]; then
+            raw_ok=true
+        else
+            raw_names="$names"
+        fi
+    else
+        raw_names="$names"
+    fi
+
+    # Without complete raw header inspection on a case-insensitive filesystem,
+    # refuse archives with non-ASCII or escaped names outside project/ so
+    # leaf-only PAX Unicode directory prefixes cannot silently merge.
+    if [[ "$raw_ok" == false ]] && unpack_fs_is_case_insensitive; then
+        if _listing_has_non_ascii_non_project "$clean_names" 1; then
+            log_error "Cannot verify raw archive member names for Unicode collisions on a case-insensitive filesystem (requires perl and gzip)"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
+    fi
+
+    # Catch duplicate regular files (and, when raw header inspection is
+    # unavailable, duplicate directory records) under session-context/,
+    # extra-dirs/, nested sessions/ paths, or non-ASCII sessions/ entries —
+    # including PAX NFC/NFD pairs that bsdtar prints identically. Identical
+    # ASCII regular sessions/<id>.jsonl duplicates keep existing handling.
+    if [[ "$pairs_ok" == true ]]; then
+        dup_ctx=$(LC_ALL=C awk -v check_dirs="$([ "$raw_ok" = false ] && echo 1 || echo 0)" '
+            /^[-d] / {
+                rec = substr($0, 1, 1)
+                if (rec == "d" && !check_dirs) next
+                p = substr($0, 3)
+                n = split(p, part, "/")
+                if ((n >= 2 && (part[1] == "session-context" || part[1] == "extra-dirs")) ||
+                    (n >= 3 && part[1] == "sessions") ||
+                    (rec == "-" && n == 2 && part[1] == "sessions" && p ~ /[^ -~]/)) {
+                    key = rec " " p
+                    if (key in seen) {
+                        if (dup == "") dup = p
+                        next
+                    }
+                    seen[key] = 1
+                }
+            }
+            END { if (dup != "") print dup }' <<< "$pairs") || true
+        if [[ -n "$dup_ctx" ]]; then
+            log_error "Archive contains colliding context entries on this filesystem: $dup_ctx"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
+    fi
+
+    TEMP_DIR=$(mktemp -d)
+    if temp_phys=$(resolve_physical_path "$TEMP_DIR" && printf x); then
+        temp_phys="${temp_phys%$'\nx'}"
+    else
+        temp_phys=""
+    fi
+    if [[ -n "$temp_phys" && -d "$temp_phys" && "$temp_phys" -ef "$TEMP_DIR" ]]; then
+        TEMP_DIR="$temp_phys"
+    fi
+    if ! archive_tar -xzf "$UNPACK_SNAPSHOT" -C "$TEMP_DIR"; then
+        log_error "Failed to extract archive: $ARCHIVE_PATH"
+        exit 1
+    fi
+
+    # Require the exact canonical project/ directory before preview or any
+    # destructive --force deletion in execute_unpack.
+    project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
+    if [[ -z "$project_dir" || ! -d "$project_dir" || -L "$project_dir" ]]; then
+        log_error "Invalid archive: missing project/ directory"
+        log_error "Refusing to unpack: nothing was changed"
+        exit 1
+    fi
+
+    # Mixed filesystems (case-sensitive temp dir + case-insensitive destination):
+    # the extraction count cannot detect Unicode case-folding or normalization
+    # collisions that only happen when copying to the destination, so refuse
+    # non-ASCII paths outside project/ conservatively before any target write.
+    if ! dir_is_case_insensitive "$TEMP_DIR" probe && \
+        { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
+        if { [[ "$raw_ok" == true ]] && _listing_has_non_ascii_non_project "$raw_names" 0; } || \
+            { [[ "$raw_ok" == false ]] && _listing_has_non_ascii_non_project "$clean_names" 1; } || \
+            _extracted_has_non_ascii_non_project "$TEMP_DIR"; then
+            log_error "Archive contains non-ASCII paths outside project/ that cannot be safely verified across a case-sensitive temp directory and a case-insensitive destination"
+            log_error "Set TMPDIR on the destination filesystem or rename non-ASCII session/context entries first."
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
+    fi
+
+    # Post-extraction pigeonhole check keeping both independent lower bounds:
+    # the plain tar -tzf listing and (when complete) the raw header names
+    # preserving NFC vs NFD bytes and reversible backslash/CR/LF escapes.
+    archive_unique_names=$(_count_unique_non_project_paths "$names") || archive_unique_names=0
+    archive_unique="$archive_unique_names"
+    if [[ "$raw_ok" == true ]]; then
+        archive_unique_raw=$(_count_unique_non_project_paths "$raw_names") || archive_unique_raw=0
+        if [[ "$archive_unique_raw" -gt "$archive_unique" ]]; then
+            archive_unique="$archive_unique_raw"
+        fi
+    fi
+    extracted_count=$(find "$TEMP_DIR" -mindepth 1 \( -path "$project_dir" -o -path "$project_dir/*" \) -prune -o -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
+    if [[ "$extracted_count" -lt "$archive_unique" ]]; then
+        log_error "Archive contains paths that collapse to one entry on this filesystem"
+        log_error "Refusing to unpack: nothing was changed"
+        exit 1
+    fi
+
+    sessions_dir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
+    if [[ "$pairs_ok" == true && -n "$sessions_dir" ]]; then
+        UNPACK_ARCHIVE_IDS=$(LC_ALL=C comm -12 \
+            <(_session_ids_from_pairs "$pairs" | LC_ALL=C sort -u) \
+            <(session_ids_in "$sessions_dir" | LC_ALL=C sort -u))
+    fi
+    if [[ "$pairs_ok" == true ]]; then
+        UNPACK_UNSAFE_CONTEXT=$(_unsafe_context_from_pairs "$pairs")
+    else
+        UNPACK_UNSAFE_CONTEXT=$(printf '%s\n' session-context extra-dirs)
+    fi
+
+    rm -f "$UNPACK_SNAPSHOT"
+    UNPACK_SNAPSHOT=""
+    UNPACK_PREPARED=true
+}
+
 # Validate inputs for unpack operation
 validate_unpack() {
+    if [[ -z "$DESTINATION" ]]; then
+        log_error "Destination path required"
+        exit 1
+    fi
+    reject_newline_path "Destination path" "$DESTINATION"
+
     # Validate archive exists and is readable
     if [[ ! -f "$ARCHIVE_PATH" ]]; then
         log_error "Archive file does not exist: $ARCHIVE_PATH"
         exit 1
     fi
 
-    # Validate archive is a valid claudepack (tar.gz with manifest)
-    if ! archive_tar -tzf "$ARCHIVE_PATH" manifest.json &>/dev/null; then
-        log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
-        exit 1
-    fi
+    # Snapshot, validate, classify and extract once before any target write
+    prepare_unpack_snapshot
 
-    # Resolve destination path
+    # Resolve destination path (defer mkdir -p for --parents until execution)
     local dest_parent
-    dest_parent=$(path_dirname "$DESTINATION")
+    parent_dir_exact "$DESTINATION"
+    dest_parent="$REPLY"
     if [[ ! -d "$dest_parent" ]]; then
         if [[ "$PARENTS" == true ]]; then
-            if [[ "$DRY_RUN" == false ]]; then
-                mkdir -p "$dest_parent"
-                log_verbose "Created parent directories: $dest_parent"
-            else
+            NEED_CREATE_PARENTS=true
+            if [[ "$DRY_RUN" == true ]]; then
                 log_info "Would create parent directories: $dest_parent"
             fi
         else
@@ -1696,6 +3336,51 @@ validate_unpack() {
         echo "Use --force to overwrite"
         exit 1
     fi
+
+    # Refuse an archive living (lexically or physically through symlinks) inside
+    # a directory --force would actually delete. TEMP_DIR was canonicalized in
+    # prepare_unpack_snapshot, so physically nested dirs and inward-pointing
+    # symlinks are refused while outward-pointing TMPDIR symlinks whose physical
+    # extraction directory survives outside the deleted targets are accepted.
+    local archive_abs archive_phys temp_abs temp_phys
+    if [[ "$FORCE" == true ]]; then
+        archive_abs=$(get_absolute_path "$ARCHIVE_PATH" && printf x)
+        archive_abs="${archive_abs%$'\nx'}"
+        if archive_phys=$(resolve_physical_path "$ARCHIVE_PATH" && printf x); then
+            archive_phys="${archive_phys%$'\nx'}"
+        else
+            archive_phys=""
+        fi
+        if [[ -z "$archive_phys" || -L "$archive_phys" || ! -e "$archive_phys" || ! "$archive_phys" -ef "$ARCHIVE_PATH" ]]; then
+            log_error "Could not verify physical path of archive before --force deletion: $ARCHIVE_PATH"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
+        if archive_inside_target "$archive_abs" "$archive_phys" "$DEST_ABS" || \
+            { unpack_will_replace_sessions && archive_inside_target "$archive_abs" "$archive_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
+            log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
+            log_error "Move the archive out of the target directory before unpacking with --force."
+            exit 1
+        fi
+        temp_abs=$(get_absolute_path "$TEMP_DIR" && printf x)
+        temp_abs="${temp_abs%$'\nx'}"
+        if temp_phys=$(resolve_physical_path "$TEMP_DIR" && printf x); then
+            temp_phys="${temp_phys%$'\nx'}"
+        else
+            temp_phys=""
+        fi
+        if [[ -z "$temp_phys" || -L "$temp_phys" || ! -d "$temp_phys" || ! "$temp_phys" -ef "$TEMP_DIR" ]]; then
+            log_error "Could not verify physical path of temporary extraction directory before --force deletion: $TEMP_DIR"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
+        if archive_inside_target "$temp_abs" "$temp_phys" "$DEST_ABS" || \
+            { unpack_will_replace_sessions && archive_inside_target "$temp_abs" "$temp_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
+            log_error "Temporary extraction directory is inside a directory that --force would remove: $TEMP_DIR"
+            log_error "Set TMPDIR outside the target directory before unpacking with --force."
+            exit 1
+        fi
+    fi
 }
 
 # Validate inputs for info operation
@@ -1716,6 +3401,9 @@ resolve_fix_path() {
 
 # Validate inputs for fix operation
 validate_fix() {
+    [[ -n "$FIX_FROM" ]] && reject_newline_path "--from path" "$FIX_FROM"
+    [[ -n "$FIX_TO" ]] && reject_newline_path "--to path" "$FIX_TO"
+
     # --fix with --from/--to: validate both exist/don't exist
     if [[ -n "$FIX_FROM" && -n "$FIX_TO" ]]; then
         # --from path should NOT exist (project was moved away)
@@ -1813,6 +3501,13 @@ show_preview_move() {
         echo ""
     fi
 
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        echo "Legacy Per-Project Directories (in $CLAUDE_DIR):"
+        print_extra_plan "  "
+        echo ""
+    fi
+    print_context_stays_linked "$OLD_ENCODED" "Session-Linked Context:" blank
+
     if [[ ${#PLAN_DST[@]} -gt 0 || -d "$PROJECTS_DIR/$NEW_ENCODED" ]]; then
         echo "Session transcript paths will be updated where references match."
         echo ""
@@ -1871,6 +3566,25 @@ show_preview_remove() {
     fi
     echo ""
 
+    if [[ ${#REMOVE_CONTEXT[@]} -gt 0 || $REMOVE_CONTEXT_KEPT -gt 0 ]]; then
+        echo "Session-Linked Context to DELETE:"
+        if [[ ${#REMOVE_CONTEXT[@]} -gt 0 ]]; then
+            echo "  ${#REMOVE_CONTEXT[@]} item(s) for $(context_session_count "${REMOVE_CONTEXT[@]}") session(s)"
+            print_context_summary "    " "${REMOVE_CONTEXT[@]}"
+        else
+            echo "  (none)"
+        fi
+        if [[ $REMOVE_CONTEXT_KEPT -gt 0 ]]; then
+            echo "  Kept: $REMOVE_CONTEXT_KEPT session(s) also referenced by another project folder"
+        fi
+        echo ""
+    fi
+    if [[ ${#REMOVE_EXTRAS[@]} -gt 0 ]]; then
+        echo "Legacy Per-Project Directories to DELETE:"
+        print_legacy_entries "  " "${REMOVE_EXTRAS[@]}"
+        echo ""
+    fi
+
     # Count history.jsonl entries to remove
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
@@ -1913,6 +3627,18 @@ show_preview_pack() {
     fi
     echo ""
 
+    if [[ ${#PACK_CONTEXT[@]} -gt 0 ]]; then
+        echo "Session-Linked Context to Include:"
+        echo "  ${#PACK_CONTEXT[@]} item(s) for $(context_session_count "${PACK_CONTEXT[@]}") session(s)"
+        print_context_summary "    " "${PACK_CONTEXT[@]}"
+        echo ""
+    fi
+    if [[ ${#PACK_EXTRAS[@]} -gt 0 ]]; then
+        echo "Legacy Per-Project Directories to Include:"
+        print_legacy_entries "  " "${PACK_EXTRAS[@]}"
+        echo ""
+    fi
+
     # Count history.jsonl entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
@@ -1935,6 +3661,73 @@ manifest_value() {
         sed -e "s/^\"$key\"[[:space:]]*:[[:space:]]*\"//" -e 's/"$//' | json_unescape_stream || true
 }
 
+# Pair plain listing ($1) and verbose listing ($2) line by line into
+# "<type> <normalized_path>" records. Fails unless both are non-empty, have
+# equal line counts and every verbose line starts with a valid mode string.
+_pair_archive_listings() {
+    local names="$1" types="$2" cr=$'\r'
+    local mode_re='^[a-zA-Z?-][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]'
+    [[ -n "$names" && -n "$types" ]] || return 1
+    [[ "$(wc -l <<< "$names")" -eq "$(wc -l <<< "$types")" ]] || return 1
+    if LC_ALL=C grep -vqE "$mode_re" <<< "$types"; then
+        return 1
+    fi
+    LC_ALL=C paste -d ' ' <(LC_ALL=C cut -c1 <<< "$types") <(LC_ALL=C sed "s/$cr\$//" <<< "$names") | \
+        LC_ALL=C sed -E -e 's|^(.) |\1 /|' -e 's|//+|/|g' \
+            -e ':a' -e 's|/\./|/|' -e 'ta' -e 's|^(.) /(\./)*|\1 |' -e 's|/\.$||' -e 's|/$||'
+}
+
+# Print "<type> <path>" for every record of the archive, in archive order.
+# Optional $1 overrides the archive path (defaults to snapshot or ARCHIVE_PATH).
+archive_paired_records() {
+    local archive="${1:-${UNPACK_SNAPSHOT:-$ARCHIVE_PATH}}" names types
+    names=$(LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null) || return 1
+    types=$(LC_ALL=C archive_tar -tvzf "$archive" 2>/dev/null) || return 1
+    _pair_archive_listings "$names" "$types"
+}
+
+_session_ids_from_pairs() {
+    local pairs="$1" regular special
+    regular=$(LC_ALL=C sed -nE 's|^- sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
+    special=$(LC_ALL=C sed -nE -e '/^- /d' -e 's|^. sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
+    LC_ALL=C comm -23 <(printf '%s\n' "$regular") <(printf '%s\n' "$special") | while IFS= read -r id; do
+        if [[ -n "$id" ]] && valid_context_name "$id"; then printf '%s\n' "$id"; fi
+    done
+}
+
+# Print the session IDs of the regular <id>.jsonl transcripts in the
+# archive's sessions/ member, sorted and unique. Only a regular file is a
+# transcript. Records come from archive_paired_records; if its listings
+# do not validate, no ID is printed. An ID qualifies if a regular record
+# sessions/<id>.jsonl exists and no other record (hard link, symlink,
+# directory, ...) has that normalized name; a member such as
+# "sessions/<id>.jsonl copy/" has another name. Optional $1 overrides path.
+archive_session_ids() {
+    local pairs
+    pairs=$(archive_paired_records "${1:-}") || return 0
+    _session_ids_from_pairs "$pairs"
+}
+
+_unsafe_context_from_pairs() {
+    local pairs="$1"
+    LC_ALL=C sed -nE -e '/^[-d] /d' \
+        -e 's#^. ((session-context|extra-dirs)(/[^/]+)?(/[^/]+)?)(/.*)?$#\1#p' <<< "$pairs" | LC_ALL=C sort -u
+}
+
+# Print the session-context/ and extra-dirs/ entries that must not be
+# restored because a record at or under them is neither a regular file nor
+# a directory (a hard link, symlink, FIFO or device), sorted and unique.
+# An entry is named by at most three path components. When the listings do
+# not validate, both trees are printed, so nothing of them is restored.
+archive_unsafe_context_entries() {
+    local pairs
+    if ! pairs=$(archive_paired_records "${1:-}"); then
+        printf '%s\n' session-context extra-dirs
+        return 0
+    fi
+    _unsafe_context_from_pairs "$pairs"
+}
+
 # Show preview for unpack operation
 show_preview_unpack() {
     echo ""
@@ -1945,24 +3738,29 @@ show_preview_unpack() {
     fi
     echo ""
 
-    # Extract and show manifest info
-    TEMP_DIR=$(mktemp -d)
-    archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json 2>/dev/null || true
+    # Reuse the immutable snapshot extracted during validate_unpack
+    if [[ "$UNPACK_PREPARED" != true ]]; then
+        prepare_unpack_snapshot
+    fi
 
     local original_path=""
     local pack_date=""
     local pack_version=""
-    if [[ -f "$TEMP_DIR/manifest.json" ]]; then
+    local manifest_path=""
+    manifest_path=$(exact_child_path "$TEMP_DIR" "manifest.json" 2>/dev/null || true)
+    if [[ -n "$manifest_path" && -f "$manifest_path" ]]; then
         # Parse JSON with grep/sed (avoiding jq dependency)
         # Handle both "key":"value" and "key": "value" formats
-        original_path=$(manifest_value original_path "$TEMP_DIR/manifest.json")
-        pack_date=$(grep -o '"pack_date"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"pack_date"[[:space:]]*:[[:space:]]*"//;s/"$//')
-        pack_version=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"version"[[:space:]]*:[[:space:]]*"//;s/"$//')
-        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        original_path=$(manifest_value original_path "$manifest_path")
+        pack_date=$(grep -o '"pack_date"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"pack_date"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        pack_version=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"version"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
     fi
 
-    local archive_size
-    archive_size=$(du -h "$ARCHIVE_PATH" 2>/dev/null | cut -f1)
+    local archive_size="${UNPACK_ARCHIVE_SIZE:-}"
+    if [[ -z "$archive_size" ]]; then
+        archive_size=$(du -h "$ARCHIVE_PATH" 2>/dev/null | cut -f1)
+    fi
     echo "Archive:"
     printf '%s\n' "  Path: $ARCHIVE_PATH"
     printf '%s\n' "  Size: $archive_size"
@@ -1989,15 +3787,49 @@ show_preview_unpack() {
         echo ""
     fi
 
+    # Session-linked context and legacy entries (older archives have
+    # neither): reuse the exact cached IDs and refusals from the snapshot
+    local sc_root ed_root
+    sc_root=$(exact_child_path "$TEMP_DIR" "session-context" 2>/dev/null || true)
+    ed_root=$(exact_child_path "$TEMP_DIR" "extra-dirs" 2>/dev/null || true)
+    if [[ -n "$sc_root" || -n "$ed_root" ]]; then
+        restore_archived_context "$TEMP_DIR" false "$UNPACK_ARCHIVE_IDS" "$UNPACK_UNSAFE_CONTEXT"
+        if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
+            echo "Session-Linked Context:"
+            echo "  $CONTEXT_RESTORE_NEW item(s) to restore, $CONTEXT_RESTORE_KEPT already present (kept)"
+            echo ""
+        fi
+        if [[ ${#LEGACY_RESTORE[@]} -gt 0 ]]; then
+            echo "Legacy Per-Project Directories to restore (in $CLAUDE_DIR):"
+            local rel slash ed_sub ed_entry
+            for rel in "${LEGACY_RESTORE[@]}"; do
+                # A trailing slash only for directories (a legacy entry
+                # such as debug/<encoded> can be a regular file)
+                slash=""
+                ed_sub=$(exact_child_path "$ed_root" "${rel%%/*}" 2>/dev/null || true)
+                ed_entry=$(exact_child_path "$ed_sub" "$OLD_ENCODED" 2>/dev/null || true)
+                if [[ -n "$ed_entry" && -d "$ed_entry" ]]; then
+                    slash="/"
+                fi
+                echo "  $rel$slash"
+            done
+            echo ""
+        fi
+    fi
+
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
         printf '%s\n' "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
         echo ""
     fi
 
-    # Clean up temp dir but preserve TEMP_DIR variable for later use
-    rm -rf "$TEMP_DIR"
-    TEMP_DIR=""
+    # A dry run is done with the extraction; a real unpack reuses it
+    # (cleanup removes it on cancel or error)
+    if [[ "$DRY_RUN" == true ]]; then
+        rm -rf "$TEMP_DIR"
+        TEMP_DIR=""
+        UNPACK_PREPARED=false
+    fi
 }
 
 # Dispatch to appropriate preview function
@@ -2093,6 +3925,12 @@ execute_move() {
         log_info "Migrating history folders..."
         apply_history_plan
     fi
+    # Legacy encoded-path entries (file-history/, todos/, shell-snapshots/,
+    # debug/). Session-linked context keeps its session IDs and stays put.
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        log_info "Migrating legacy context entries..."
+        apply_extra_plan
+    fi
 
     # Step 4: Rewrite path references in session transcripts.
     rewrite_paths_in_session_jsonls "$SOURCE_ABS" "$DEST_ABS"
@@ -2141,6 +3979,22 @@ execute_remove() {
         log_success "Deleted session folder"
     fi
 
+    # Step 3b: Delete session-linked context of unshared sessions and the
+    # project's legacy entries (planned in validate_remove). Global shell
+    # snapshots are never part of either list.
+    if [[ ${#REMOVE_CONTEXT[@]} -gt 0 ]]; then
+        log_info "Deleting session-linked context..."
+        delete_context_entries "${REMOVE_CONTEXT[@]}"
+        log_success "Deleted ${#REMOVE_CONTEXT[@]} session-linked context item(s)"
+    fi
+    if [[ $REMOVE_CONTEXT_KEPT -gt 0 ]]; then
+        log_info "Kept context of $REMOVE_CONTEXT_KEPT session(s) referenced by another project folder"
+    fi
+    if [[ ${#REMOVE_EXTRAS[@]} -gt 0 ]]; then
+        delete_context_entries "${REMOVE_EXTRAS[@]}"
+        log_success "Deleted ${#REMOVE_EXTRAS[@]} legacy context entr(ies)"
+    fi
+
     # Step 4: Delete project folder
     log_info "Deleting project folder..."
     rm -rf "$SOURCE_ABS"
@@ -2177,6 +4031,44 @@ execute_pack() {
         mkdir -p "$TEMP_DIR/sessions"
     fi
 
+    # Step 2b: Copy session-linked context and legacy entries. Entries that
+    # contain a symlink are skipped: an archive never carries one.
+    local rel packed_context=() packed_extras=()
+    if [[ ${#PACK_CONTEXT[@]} -gt 0 ]]; then
+        log_info "Copying session-linked context..."
+        for rel in "${PACK_CONTEXT[@]}"; do
+            if contains_symlink "$CLAUDE_DIR/$rel"; then
+                log_warn "Skipping session context that contains a symlink: $CLAUDE_DIR/$rel"
+                continue
+            fi
+            mkdir -p "$TEMP_DIR/session-context/${rel%/*}"
+            cp -Rp "$CLAUDE_DIR/$rel" "$TEMP_DIR/session-context/$rel"
+            packed_context+=("$rel")
+        done
+        log_success "Copied ${#packed_context[@]} session-linked context item(s)"
+    fi
+    if [[ ${#PACK_EXTRAS[@]} -gt 0 ]]; then
+        for rel in "${PACK_EXTRAS[@]}"; do
+            if contains_symlink "$CLAUDE_DIR/$rel"; then
+                log_warn "Skipping legacy context entry that contains a symlink: $CLAUDE_DIR/$rel"
+                continue
+            fi
+            mkdir -p "$TEMP_DIR/extra-dirs/${rel%/*}"
+            cp -Rp "$CLAUDE_DIR/$rel" "$TEMP_DIR/extra-dirs/$rel"
+            packed_extras+=("$rel")
+        done
+        log_success "Copied ${#packed_extras[@]} legacy context entr(ies)"
+    fi
+    local context_sessions=0 extras_json=""
+    if [[ ${#packed_context[@]} -gt 0 ]]; then
+        context_sessions=$(context_session_count "${packed_context[@]}")
+    fi
+    if [[ ${#packed_extras[@]} -gt 0 ]]; then
+        for rel in "${packed_extras[@]}"; do
+            extras_json="${extras_json}${extras_json:+, }\"${rel%%/*}\""
+        done
+    fi
+
     # Step 3: Extract history entries
     log_info "Extracting history entries..."
     if [[ -f "$HISTORY_FILE" ]]; then
@@ -2198,7 +4090,9 @@ execute_pack() {
   "pack_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "original_path": "$(json_escape_string "$SOURCE_ABS")",
   "encoded_path": "$OLD_ENCODED",
-  "project_name": "$(json_escape_string "$project_name")"
+  "project_name": "$(json_escape_string "$project_name")",
+  "session_context": {"sessions": $context_sessions, "entries": ${#packed_context[@]}},
+  "legacy_extra_dirs": [$extras_json]
 }
 EOF
     log_success "Created manifest"
@@ -2207,9 +4101,16 @@ EOF
     log_info "Creating archive..."
     # Remove existing archive if force flag is set
     if [[ -e "$ARCHIVE_PATH" && "$FORCE" == true ]]; then
-        rm -f "$ARCHIVE_PATH"
+        rm -f -- "$ARCHIVE_PATH"
     fi
-    archive_tar -czf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json project sessions history-entries.jsonl
+    local members=(manifest.json project sessions history-entries.jsonl)
+    if [[ -d "$TEMP_DIR/session-context" ]]; then
+        members+=(session-context)
+    fi
+    if [[ -d "$TEMP_DIR/extra-dirs" ]]; then
+        members+=(extra-dirs)
+    fi
+    archive_tar -czf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}"
     log_success "Created archive"
 
     # Clean up temp directory
@@ -2234,24 +4135,32 @@ execute_unpack() {
     echo "Starting unpack..."
     echo ""
 
-    # Create temp directory for extraction
-    TEMP_DIR=$(mktemp -d)
-    log_verbose "Created temp directory: $TEMP_DIR"
-
-    # Step 1: Extract archive
+    # Step 1: Reuse the private immutable snapshot prepared before preview
     log_info "Extracting archive..."
-    archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"
+    if [[ "$UNPACK_PREPARED" != true || -z "$TEMP_DIR" || ! -d "$TEMP_DIR" ]]; then
+        prepare_unpack_snapshot
+    fi
     log_success "Extracted archive"
 
     # Step 2: Read manifest for original path
-    local original_path=""
-    if [[ -f "$TEMP_DIR/manifest.json" ]]; then
+    local original_path="" manifest_path="" project_dir="" sessions_dir="" sc_root="" ed_root="" history_src=""
+    manifest_path=$(exact_child_path "$TEMP_DIR" "manifest.json" 2>/dev/null || true)
+    if [[ -n "$manifest_path" && -f "$manifest_path" ]]; then
         # Handle both "key":"value" and "key": "value" formats
-        original_path=$(manifest_value original_path "$TEMP_DIR/manifest.json")
-        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        original_path=$(manifest_value original_path "$manifest_path")
+        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
     fi
     log_verbose "Original path from manifest: $original_path"
     log_verbose "Original encoded path: $OLD_ENCODED"
+
+    # Pre-create the transcript backup directory before backup or --force
+    # deletions when sessions will be rewritten.
+    if unpack_will_replace_sessions && [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
+        if ! create_transcript_backup_dir; then
+            log_error "Failed to create temporary directory for transcript rewriting"
+            exit 1
+        fi
+    fi
 
     # Step 3: Backup history.jsonl
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
@@ -2263,14 +4172,25 @@ execute_unpack() {
         rm -rf "$DEST_ABS"
     fi
 
-    # Step 5: Copy project folder to destination
+    # Step 5: Copy project folder to destination (creating parents only now)
+    if [[ "$NEED_CREATE_PARENTS" == true ]]; then
+        parent_dir_exact "$DEST_ABS"
+        mkdir -p -- "$REPLY"
+        log_verbose "Created parent directories: $REPLY"
+    fi
+    project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
+    if [[ -z "$project_dir" || ! -d "$project_dir" || -L "$project_dir" ]]; then
+        log_error "Invalid archive: missing project/ directory"
+        exit 1
+    fi
     log_info "Copying project to destination..."
-    cp -R "$TEMP_DIR/project" "$DEST_ABS"
+    cp -R "$project_dir" "$DEST_ABS"
     PROJECT_FOLDER_MOVED=true
     log_success "Copied project to: $DEST_ABS"
 
     # Step 6: Copy sessions with new encoded path
-    if [[ -d "$TEMP_DIR/sessions" ]] && [[ -n "$(ls -A "$TEMP_DIR/sessions" 2>/dev/null)" ]]; then
+    if unpack_will_replace_sessions; then
+        sessions_dir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
         # Remove existing session folder if force
         if [[ -d "$PROJECTS_DIR/$NEW_ENCODED" && "$FORCE" == true ]]; then
             rm -rf "$PROJECTS_DIR/$NEW_ENCODED"
@@ -2279,7 +4199,7 @@ execute_unpack() {
         log_info "Copying session folder..."
         mkdir -p "$PROJECTS_DIR/$NEW_ENCODED"
         HISTORY_FOLDER_MOVED=true
-        cp -R "$TEMP_DIR/sessions/." "$PROJECTS_DIR/$NEW_ENCODED/"
+        cp -R "$sessions_dir/." "$PROJECTS_DIR/$NEW_ENCODED/"
 
         if [[ -n "$original_path" ]]; then
             rewrite_paths_in_session_jsonls "$original_path" "$DEST_ABS"
@@ -2287,17 +4207,31 @@ execute_unpack() {
         log_success "Copied session folder"
     fi
 
+    # Step 6b: Restore session-linked context and legacy entries using the
+    # exact IDs and refusals cached from the immutable snapshot.
+    sc_root=$(exact_child_path "$TEMP_DIR" "session-context" 2>/dev/null || true)
+    ed_root=$(exact_child_path "$TEMP_DIR" "extra-dirs" 2>/dev/null || true)
+    if [[ -n "$sc_root" || -n "$ed_root" ]]; then
+        log_info "Restoring session-linked context..."
+        restore_archived_context "$TEMP_DIR" true "$UNPACK_ARCHIVE_IDS" "$UNPACK_UNSAFE_CONTEXT"
+        log_success "Restored $CONTEXT_RESTORE_NEW session-linked context item(s) and ${#LEGACY_RESTORE[@]} legacy context entr(ies)"
+        if [[ $CONTEXT_RESTORE_KEPT -gt 0 ]]; then
+            log_warn "Kept $CONTEXT_RESTORE_KEPT existing session-linked context item(s)"
+        fi
+    fi
+
     # Step 7: Append history entries with updated paths
-    if [[ -f "$TEMP_DIR/history-entries.jsonl" ]] && [[ -s "$TEMP_DIR/history-entries.jsonl" ]]; then
+    history_src=$(exact_child_path "$TEMP_DIR" "history-entries.jsonl" 2>/dev/null || true)
+    if [[ -n "$history_src" && -f "$history_src" && -s "$history_src" ]]; then
         log_info "Appending history entries..."
 
         # Rewrite project keys in the extracted history index before appending.
         if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
-            update_history_paths "$original_path" "$DEST_ABS" "$TEMP_DIR/history-entries.jsonl"
+            update_history_paths "$original_path" "$DEST_ABS" "$history_src"
         fi
 
         # Append to history file
-        cat "$TEMP_DIR/history-entries.jsonl" >> "$HISTORY_FILE"
+        cat "$history_src" >> "$HISTORY_FILE"
         HISTORY_MODIFIED=true
         log_success "Appended history entries"
     fi
@@ -2305,6 +4239,7 @@ execute_unpack() {
     # Clean up temp directory
     rm -rf "$TEMP_DIR"
     TEMP_DIR=""
+    UNPACK_PREPARED=false
 
     echo ""
     log_success "Unpack complete!"
@@ -2800,6 +4735,31 @@ execute_info() {
     fi
     echo ""
 
+    # Another live project with the same encoded name may own the history
+    # folder and the legacy entries listed below
+    if ! check_root_owner "$encoded" "$SOURCE_ABS"; then
+        echo -e "${YELLOW}Shared encoded name: ambiguous owner${NC}"
+        echo "  $encoded is also used by the live project $ROOT_COMPETITOR."
+        echo "  The session folder, session-linked context and legacy entries below"
+        echo "  may belong to it; move, fix, remove and pack refuse this project."
+        echo ""
+    fi
+
+    # Session-linked context (keyed by session ID) and legacy entries
+    collect_session_context "$(session_ids_in "$PROJECTS_DIR/$encoded")"
+    if [[ ${#CONTEXT_ENTRIES[@]} -gt 0 ]]; then
+        echo "Session-linked context ($(context_session_count "${CONTEXT_ENTRIES[@]}") session(s), keyed by session ID):"
+        print_context_summary "  " "${CONTEXT_ENTRIES[@]}"
+    else
+        echo "Session-linked context: none found"
+    fi
+    collect_legacy_extras "$encoded"
+    if [[ ${#LEGACY_ENTRIES[@]} -gt 0 ]]; then
+        echo "Legacy per-project directories (in $CLAUDE_DIR):"
+        print_legacy_entries "  " "${LEGACY_ENTRIES[@]}"
+    fi
+    echo ""
+
     # History entries
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
@@ -2844,10 +4804,21 @@ execute_fix_explicit() {
 
     local changes=0
 
+    # The old root folder and legacy entries must belong to the old path
+    # alone; the new path never competes (same-encoding renames)
+    if ! check_root_owner "$old_encoded" "$old_path" "$new_path"; then
+        report_root_ambiguous "$old_encoded" "$old_path"
+        return 1
+    fi
+
     # Plan every history folder migration (root and nested) before
     # anything is changed, and refuse symlinked or aliased folders
     build_history_plan "$old_path" "$new_path" "$old_encoded" "$new_encoded"
     if ! validate_history_plan; then
+        return 1
+    fi
+    build_extra_plan "$old_encoded" "$new_encoded"
+    if ! validate_extra_plan "$old_path" "$new_path"; then
         return 1
     fi
 
@@ -2879,6 +4850,14 @@ execute_fix_explicit() {
         echo "Note: some old and new session folder names overlap; those folders"
         printf '%s\n' "      are moved through a temporary staging name inside $PROJECTS_DIR"
     fi
+
+    # Legacy encoded-path entries; session-linked context stays linked
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        echo "Legacy per-project directories (in $CLAUDE_DIR):"
+        print_extra_plan "  "
+        changes=1
+    fi
+    print_context_stays_linked "$old_encoded" "Session-linked context:"
 
     if transcript_targets_exist "$old_path" "$new_path" "$new_encoded"; then
         echo "Session transcript paths will be updated where references match."
@@ -2942,6 +4921,9 @@ execute_fix_explicit() {
     # Rename or merge the root and nested session folders
     if [[ ${#PLAN_SRC[@]} -gt 0 ]]; then
         apply_history_plan
+    fi
+    if [[ ${#EXTRA_SRC[@]} -gt 0 ]]; then
+        apply_extra_plan
     fi
 
     rewrite_paths_in_session_jsonls "$old_path" "$new_path"
@@ -3110,36 +5092,55 @@ execute_fix_auto() {
         # Try to find the project by name on disk using common locations
         local matches=""
         local match_seen=""
+        local skipped_lf=false
 
         # Search for directories with same name in common parent locations
         local bp_parent
-        bp_parent=$(path_dirname "$bp")
+        parent_dir_exact "$bp"
+        bp_parent="$REPLY"
         local bp_grandparent
-        bp_grandparent=$(path_dirname "$bp_parent")
+        parent_dir_exact "$bp_parent"
+        bp_grandparent="$REPLY"
 
         # Look in parent directory and grandparent directory
-        local search_dirs=("$bp_parent" "$bp_grandparent")
+        local sdir search_dirs=("$bp_parent" "$bp_grandparent")
         if [[ -n "${HOME:-}" ]]; then
             search_dirs+=("$HOME" "$HOME/Documents" "$HOME/Projects" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace")
         fi
         for search_dir in "${search_dirs[@]}"; do
             if [[ -d "$search_dir" ]]; then
-                while IFS= read -r match; do
+                sdir="${search_dir%/}"
+                [[ -n "$sdir" ]] || sdir="/"
+                while IFS= read -r -d '' match; do
+                    [[ "${match##*/}" == "$bp_name" ]] || continue
+                    if [[ "$match" == *$'\n'* ]]; then
+                        skipped_lf=true
+                        continue
+                    fi
                     [[ -d "$match" ]] || continue
                     local match_abs
-                    match_abs=$(get_absolute_path "$match")
+                    match_abs=$(get_absolute_path "$match" && printf x) || continue
+                    match_abs="${match_abs%$'\nx'}"
+                    if [[ "$match_abs" == *$'\n'* ]]; then
+                        skipped_lf=true
+                        continue
+                    fi
                     # Don't match the broken path itself, deduplicate
                     if [[ "$match_abs" != "$bp" ]] && ! _list_has "$match_seen" "$match_abs"; then
                         matches="${matches}${matches:+$'\n'}${match_abs}"
                         match_seen="${match_seen}${match_seen:+$'\n'}${match_abs}"
                     fi
-                done < <(find "$search_dir" -maxdepth 3 -type d -name "$(escape_glob "$bp_name")" 2>/dev/null)
+                done < <(find "$sdir" -maxdepth 3 -type d -print0 2>/dev/null)
             fi
         done
 
         local match_count=0
         if [[ -n "$matches" ]]; then
             match_count=$(printf '%s\n' "$matches" | wc -l | tr -d ' ')
+        fi
+
+        if [[ "$skipped_lf" == true ]]; then
+            log_warn "Skipped candidate directory path(s) containing a newline character (project paths cannot contain newlines)"
         fi
 
         if [[ $match_count -eq 0 ]]; then

@@ -38,7 +38,7 @@ Test locally by running with `--dry-run` flag:
 - Paths are printed with `printf '%s'` (colors via `%b`), never `echo` or `echo -e`, so backslashes in a path stay literal (also under `bash -O xpg_echo`). Command lines printed for the user to paste (`cd ... && claude --continue`, `mkdir -p ...`, `clamp --unpack ...`, `clamp --fix ...`) quote paths with `shell_quote_path` (`shell_quote` plus a `./` prefix for a relative path that starts with `-`)
 - `resolve_absolute_path` gives a relative path that starts with `-` a `./` prefix, passes `--` to `dirname`, `basename` and `cd`, and fails (printing nothing) on an empty path or a failed step; `--fix` resolves `--from`/`--to` through `resolve_fix_path`, which stops before any write
 - `encode_path` prints with `printf`, since `/n` and `/e` encode to `-n` and `-e`, and refuses an empty result. Known-encoding lists for `--list`, `--verify`, `--prune` and automatic `--fix` come from `encode_path_list`, which fails the command rather than drop a project (and delete its folder as an orphan)
-- `find -name` gets names through `escape_glob`, so `[`, `]`, `*`, `?` and `\` in a project name match literally
+- Automatic `--fix` reads `find -print0` directory paths and filters basenames literally (`[[ "${match##*/}" == "$bp_name" ]]`), so `[`, `]`, `*`, `?`, `\`, and LF paths are never matched by glob patterns; `find -name` callers elsewhere still use `escape_glob`
 
 ## Migration Sequence
 
@@ -50,7 +50,8 @@ The script performs operations in this order (critical for rollback):
 3. Rename history folder in `~/.claude/projects/`, plus nested project
    folders (sub-projects, worktrees). If a destination folder already
    exists, merge into it (`merge_history_folder`, recursive for subfolders
-   such as `memory/`; colliding files stay in the source with a warning)
+   such as `memory/`; colliding files stay in the source with a warning).
+   Then rename or merge legacy encoded-path entries (`apply_extra_plan`)
 4. Rewrite matching bounded path references inside session transcript `.jsonl`
    files (`rewrite_paths_in_session_jsonls`: backs up modified files under
    `TRANSCRIPT_BACKUP_DIR` first, skips non-matching files, and uses
@@ -109,6 +110,134 @@ commits each fix before the next, so rollback covers only the fix in progress.
 - `apply_history_plan`: when a source is another pair's destination, phase A
   moves such sources to `.clamp-stage-$$-<i>` inside `$PROJECTS_DIR`, phase B
   renames or merges every folder into its destination.
+
+## Additional Context Directories
+
+- Session-linked context (`SESSION_CONTEXT_DIRS`): `file-history/<id>/`,
+  `todos/<id>.json`, `todos/<id>-agent-*.json`, `tasks/<id>/`,
+  `debug/<id>.txt`, `session-env/<id>/`, keyed by the session ID of a
+  `<id>.jsonl` in the history folder. `session_ids_in` discovers IDs (only
+  regular, non-symlink transcripts count) and `valid_context_name` rejects
+  empty, `.`, `..`, slash and glob names.
+  Move/fix never touch these (IDs do not change); previews report them via
+  `print_context_stays_linked`.
+- Legacy encoded-path entries (`EXTRA_DIRS`: file-history, todos,
+  shell-snapshots, debug, as `<dir>/<encoded>`): `build_extra_plan` pairs
+  the root and planned nested history folder pairs, `validate_extra_plan`
+  refuses symlinks, aliased endpoints and non-directory collisions before
+  any write, `apply_extra_plan` stages/renames/merges through `journal_mv`
+  and `_merge_dir_contents` (deferred rmdir), `commit_extra_plan` unstages
+  leftovers.
+- Root ownership: `check_root_owner` (move, fix, remove, pack) refuses
+  before any write when a history folder or legacy entry exists at the root
+  encoded name and `root_competing_owner` finds another live project with
+  that name (`history.jsonl` paths and session `cwd` values; the source and
+  the move/fix destination never compete, by name or `-ef`). Candidate
+  names match through `same_encoded_entry`: equal names, the same history
+  folder, or the same existing legacy entry in any `EXTRA_DIRS` directory
+  (`-ef`, so APFS case aliases count without case folding). `--info`
+  reports the ambiguous owner. `validate_extra_plan <old> <new>` also
+  refuses a merge into an existing destination legacy entry whose encoded
+  name another live project owns. Only the exact paths of that pair are
+  exempt (`extra_pair_paths`: `<old> -> <new>` for the root pair; for a
+  nested pair the evidence paths strictly under `<old>` that encode to the
+  nested history folder, each remapped under `<new>`), never whole
+  subtrees, so a sibling in the destination tree or an unmigrated child of
+  the source competes. Current evidence (indexed in `history.jsonl` or an
+  existing directory) wins over leftover `cwd` values, which count only
+  when nothing current exists (manual `mv`), and the chosen paths must name
+  one project (equal or `-ef` at the source or the destination). A pair
+  that cannot be established or is ambiguous is refused.
+  Destinations staged away as planned sources are not merged or checked.
+- `--remove` (`plan_remove_context`) skips sessions referenced by another
+  history folder (`session_id_shared`, every direct child including `..*`).
+  `--pack` stores `session-context/` and `extra-dirs/`, and `validate_pack`
+  already drops entries that contain a symlink. `--unpack`:
+  - `validate_unpack` calls `prepare_unpack_snapshot` before any write
+    (and defers `--parents` `mkdir -p` until `execute_unpack`, also
+    refusing an archive located lexically or physically through symlinks
+    inside a `--force` destination or a session folder that
+    `unpack_will_replace_sessions` confirms will be replaced; `TEMP_DIR` is
+    canonicalized first, so physically nested directories and
+    inward-pointing symlinks are refused while outward-pointing symlinks
+    whose physical extraction directory survives outside deleted targets
+    are accepted).
+    It copies `ARCHIVE_PATH` to a private snapshot (canonicalizing both
+    `UNPACK_SNAPSHOT` and `TEMP_DIR` via `resolve_physical_path` — using
+    `parent_dir_exact` so trailing newlines in parent paths survive — so
+    deleting a target with `--force` cannot invalidate indirect `TMPDIR`
+    paths such as `../scratch` or symlinked intermediate hops;
+    `create_transcript_backup_dir` likewise uses `parent_dir_exact` and is
+    pre-created in `execute_unpack` before backup or `--force` deletions;
+    `parent_dir_exact` is also used for per-transcript backup parent
+    directories in `rewrite_paths_in_session_jsonls` and for ancestor walks
+    in `path_is_or_under`, `resolve_absolute_path` (all branches including
+    missing parents, with sentinel-preserved captures in `get_absolute_path`,
+    `resolve_physical_path` (using `readlink -n` with a sentinel so macOS BSD
+    `readlink` cannot strip a target's trailing LF, propagating read/resolution
+    failures and rejecting remaining symlinks at the depth limit), `archive_inside_target`
+    and `validate_pack`),
+    `remap_project_path`, `mkdir_tracked_parent` and `dir_is_case_insensitive`
+    (which preserves trailing LF bytes around `tr` case toggling with a `:`
+    sentinel). Literal newlines in explicit project paths are refused up front
+    by `reject_newline_path`, empty required operands are rejected in
+    `parse_args`/`validate_unpack`, `validate_unpack` rejects any unresolved
+    symlink (`-L`) or missing/mismatched physical `-ef` identity of
+    `ARCHIVE_PATH` and `TEMP_DIR` before `--force` deletion, and
+    `execute_fix_auto` filters `find -print0` candidates by exact literal
+    basename (`[[ "${match##*/}" == "$bp_name" ]]`) before skipping
+    LF-bearing paths), reads `tar -tz` once
+    and checks `manifest.json`, runs `check_archive_case_collisions`
+    reusing that listing (via `unpack_fs_is_case_insensitive` /
+    `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
+    present in `readdir`; canonical lowercase root and known context
+    subdirectory names are pre-seeded), reads `tar -tvz` once for paired
+    classification, rejects duplicate regular records under
+    `session-context/`, `extra-dirs/`, nested `sessions/` paths or
+    non-ASCII `sessions/` names (and duplicate directory records if raw
+    header parsing is unavailable), extracts once into `TEMP_DIR`,
+    requires an exact real `project/` directory before any destructive
+    step, refuses non-ASCII paths outside `project/` conservatively when
+    `TEMP_DIR` is case-sensitive while `$PROJECTS_DIR` or `$CLAUDE_DIR` is
+    case-insensitive (`_listing_has_non_ascii_non_project` and
+    `_extracted_has_non_ascii_non_project` so materialized AppleDouble
+    sidecars are also checked), checks raw tar member paths (`archive_raw_member_paths`, honoring
+    PAX `size=` overrides, escaping `\`, CR and LF reversibly, avoiding
+    `bsdtar` NFD normalization of PAX `path=` records, skipping AppleDouble
+    `._*` headers and checking completeness against non-AppleDouble
+    `tar -tz` records; without complete raw inspection on a
+    case-insensitive filesystem, non-ASCII or backslash-escaped paths
+    outside `project/` are refused) using the greater of the plain-listing
+    and raw unique normalized counts (`_count_unique_non_project_paths`) so
+    extracted entries outside `project/` never collapse below it, caches
+    `UNPACK_ARCHIVE_IDS` and `UNPACK_UNSAFE_CONTEXT`, and removes the
+    snapshot.
+  - `show_preview_unpack` and `execute_unpack` reuse `TEMP_DIR`,
+    `UNPACK_ARCHIVE_IDS` and `UNPACK_UNSAFE_CONTEXT` without re-reading
+    `ARCHIVE_PATH`, looking up canonical archive paths (`manifest.json`,
+    `project`, `sessions`, `session-context`, `extra-dirs`,
+    `history-entries.jsonl`) with `exact_child_path`. A dry run removes
+    `TEMP_DIR`; a real unpack cleans it up on exit or failure.
+  - `_pair_archive_listings` / `archive_paired_records` pair each exact
+    name of `LC_ALL=C tar -tz` line for line with the type (first mode
+    character) of `tar -tvz`, never parsing owner, date or link columns,
+    normalize `./`, `//`, `/./` and a trailing `/`, and fail on a
+    line-count or mode mismatch. `_session_ids_from_pairs` /
+    `archive_session_ids` keep regular `sessions/<id>.jsonl` records
+    without any non-regular record of that name (none on failure),
+    intersected with `session_ids_in`. `_unsafe_context_from_pairs` /
+    `archive_unsafe_context_entries` list context entries (up to three
+    path components) with a record that is neither regular nor a
+    directory (both trees on failure).
+  - `restore_archived_context` uses `exact_child_path` for top-level
+    roots, context subdirectories and `extra-dirs/<dir>/<OLD_ENCODED>`,
+    refuses symlinked or non-directory top-level members, restores only
+    known entries of archived sessions, refuses symlinks and then the
+    unsafe entries, keeps existing entries and records created ones in
+    `UNPACK_CREATED` and created context parents in
+    `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
+- Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
+  involved. Never touch `~/.claude.json`.
 
 ## Rollback Journal
 

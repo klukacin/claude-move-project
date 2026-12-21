@@ -23,6 +23,9 @@ A bash utility that moves Claude Code projects while preserving all session hist
 - Auto-create parent directories with `-p`/`--parents`
 - Automatically migrates session history from `~/.claude/projects/`
 - Updates all path references in `~/.claude/history.jsonl`
+- Handles additional context directories: session-linked `file-history/`,
+  `todos/`, `tasks/`, `debug/` and `session-env/` entries, plus legacy
+  encoded-path entries (see [Additional Context Directories](#additional-context-directories))
 - Atomic rollback if any step fails
 - Dry-run mode to preview changes before execution
 
@@ -327,6 +330,132 @@ you; review that folder before running `--prune`. If the old folder had been
 staged because of an overlapping name, it returns to its old name, or to a
 `.clamp-conflict-*` folder when that name is taken, and clamp prints which.
 
+### Additional Context Directories
+
+Besides `projects/` and `history.jsonl`, Claude Code keeps per-session
+context in other directories of `~/.claude/`. Current Claude Code names
+these entries after the **session ID**, the name of a `<id>.jsonl` transcript
+in the project's history folder, not after the project path:
+
+| Entry | Content |
+|-------|---------|
+| `file-history/<id>/` | File snapshots for checkpoint/rewind |
+| `todos/<id>.json`, `todos/<id>-agent-*.json` | Todo lists |
+| `tasks/<id>/` | Task lists |
+| `debug/<id>.txt` | Debug logs |
+| `session-env/<id>/` | Session environment hooks |
+
+`shell-snapshots/` holds global `snapshot-<shell>-<id>.sh` files that belong
+to no project or session; clamp never moves, packs or deletes them.
+
+Older tools and scripts (for example `claude-mv`) also keep entries named
+after the encoded project path: `file-history/<encoded>`, `todos/<encoded>`,
+`shell-snapshots/<encoded>` and `debug/<encoded>` (`EXTRA_DIRS` in `clamp`).
+
+What each operation does:
+
+- **Move and `--fix`**: session IDs do not change, so session-linked context
+  stays where it is and stays linked; the preview reports how much there is.
+  Legacy encoded-path entries of the project and of its nested projects are
+  renamed with the history folders, using the same plan: they are checked
+  before any write (a symlinked entry or directory, or a collision between a
+  file and a directory, refuses the whole migration), merged into an existing
+  destination directory, staged through `.clamp-stage-*` names when old and
+  new names overlap, and rolled back with everything else if a later step
+  fails.
+- **`--pack`**: the context of the project's sessions is stored under
+  `session-context/` and legacy entries under `extra-dirs/`; `manifest.json`
+  records a summary. Entries that contain a symlink are skipped, and the
+  preview already leaves them out of its counts.
+- **`--unpack`**: restores both. Only known directories and entries of
+  sessions in the archive are restored; symlinks (including symlinked
+  `session-context/` or `extra-dirs/` members), entries with any other link
+  or special record (a hard link, FIFO or device) inside `session-context/`
+  or `extra-dirs/`, and symlinked target directories are refused, and an
+  entry that already exists is kept (with a warning), never overwritten.
+  `--dry-run` shows what would be restored: validation copies the archive to
+  a private snapshot (canonicalized to a physical path), checks that an exact `project/` directory exists,
+  classifies and extracts it once, and reuses that exact snapshot and
+  classification through confirmation and restore. An archive located
+  (lexically or physically through a symlink) inside a destination or session
+  directory that `--force` will actually remove is refused before anything is
+  deleted; an archive inside an untouched session folder (when the archive's
+  `sessions/` is empty) is left alone, and physical archive/temp-dir identity
+  is verified before `--force` deletes anything. Literal newline characters in
+  project paths (`<source>`, `<destination>`, `--from`, `--to`) are refused
+  before any write (and skipped during automatic `--fix` discovery), and empty
+  required path operands are refused. The temporary extraction directory
+  (`TMPDIR`) is canonicalized to its physical path first, so physically nested
+  directories and inward-pointing symlinks into a deleted target are refused,
+  while an outward-pointing symlink (such as `TMPDIR="$new/link"` pointing
+  outside) whose canonical extraction directory survives is accepted. If
+  the unpack fails later, the restored entries and any context directories
+  it created are removed again. Archives made by older clamp versions unpack
+  as before.
+- **`--remove`**: deletes the context of the project's sessions, except for
+  sessions that another history folder in `~/.claude/projects/` also
+  references, and the project's legacy entries.
+- **`--info`**: shows counts and sizes per directory.
+
+Only a regular `<id>.jsonl` file counts as a session: a directory or a
+symlink with that name never claims context. In an archive, a hard link
+record named `sessions/<id>.jsonl` does not count either, in the `--unpack`
+preview and in the restore alike: only a regular member at exactly
+`sessions/<id>.jsonl` counts (a leading `./` and repeated or `/./` slashes
+are ignored), and any non-regular record with that same name (a duplicate
+hard link, symlink or directory) drops the session. Members with longer
+names, such as `sessions/<id>.jsonl copy/`, never affect it, nor do owner
+names with spaces. A pack made on a case-sensitive filesystem can hold
+paths that differ only in case, such as `sessions/<id>.jsonl` and
+`sessions/<ID>.jsonl`, or `sessions/` and `Sessions/`. When the extraction
+or the destination filesystem is case-insensitive (macOS APFS), `--unpack`
+and its `--dry-run` refuse such an archive before any write (even before
+`--parents` creates a directory) and name the two colliding `sessions/`,
+`session-context/` or `extra-dirs/` paths; Unicode collisions (such as
+U+017F `ſ` aliases or NFC vs NFD names in `sessions/`, `session-context/`
+or `extra-dirs/`, including PAX archives and directory prefixes) are
+likewise refused before any write (on a case-insensitive filesystem, archives
+with non-ASCII or backslash-escaped paths outside `project/` require `perl`
+and `gzip` to verify raw member names, and are refused if either is absent;
+when extracting on a case-sensitive temp directory for a case-insensitive
+destination, non-ASCII paths outside `project/` are refused conservatively
+— inspecting both archive listings and extracted non-`project/` files,
+including materialized AppleDouble sidecars — unless `TMPDIR` is set on the
+destination filesystem),
+and exact directory entry lookups ignore
+aliases of canonical folders. On a case-sensitive
+filesystem all distinct names are restored (multiply hard-linked pairs
+such as `a` and `A` in one directory do not count as case-insensitive).
+
+The encoded name is lossy, so `/a/proj/api` and `/a/proj-api` share the
+history folder and legacy names `-a-proj-api`. If another live project (an
+existing directory or a `history.jsonl` entry, found through `history.jsonl`
+and the session `cwd` values) shares the source's encoded name while a
+history folder or legacy entry exists under it, move, `--fix`, `--remove`
+and `--pack` refuse before any write, and `--info` reports the ambiguous
+owner. On a case-insensitive filesystem (macOS APFS) names that differ only
+in case, such as `-a-proj-api` and `-a-Proj-api`, count as shared when they
+reach the same history folder or legacy entry; on a case-sensitive
+filesystem they stay distinct. Separate the two projects by hand first. A
+same-encoding rename such as `my_app` -> `my-app` is not ambiguous.
+Move and `--fix` also refuse before any write to merge legacy entries into
+an existing destination entry that another live project owns (for example
+moving `/a/dest` to `/a/proj/api` while `/a/proj-api` exists). This holds
+inside the moved and destination trees too: moving `/a/proj` (with the
+nested project `/a/proj/api/service`) to `/a/dest` refuses while
+`/a/dest/api-service` owns the entry, and moving `/a/proj` to `/a/proj-api`
+refuses while the indexed child `/a/proj/api` (without a history folder, so
+it is not migrated) owns it. A destination entry left by exactly the
+destination path (the new root, or a nested project's new path) is merged
+as before. When merging into an existing destination legacy entry, a nested
+project's path is taken from current evidence (a `history.jsonl` entry or
+an existing directory); an obsolete session `cwd` counts only when nothing
+current is left (after a manual `mv`), and evidence that names two
+different projects is refused. Without an existing destination entry
+nothing is merged, so this check does not apply.
+- **`--prune`**: only removes orphaned folders in `~/.claude/projects/`; it
+  never looks inside the context directories.
+
 ### Fix Operation
 
 The most common scenario: you already moved a folder with `mv` and Claude sessions broke.
@@ -357,6 +486,9 @@ project-name.claudepack
 ├── manifest.json        # Metadata (version, original path, timestamp)
 ├── project/             # Project files including .claude/ settings
 ├── sessions/            # Session JSONL files from ~/.claude/projects/
+├── session-context/     # Optional: file-history/, todos/, tasks/, debug/,
+│                        #   session-env/ entries of the packed sessions
+├── extra-dirs/          # Optional: legacy <dir>/<encoded-path> entries
 └── history-entries.jsonl  # Relevant entries from history.jsonl
 ```
 
@@ -395,8 +527,15 @@ The test suite covers:
 - Merging into an existing destination history folder, including `memory/`
 - Anchored session transcript `.jsonl` path rewriting and rollback
 - Windows encoding (`--encoding windows`), drive/UNC/MSYS normalization, and interactive pipe-safe prompts
-- `--prune` (orphaned folders, nothing to prune, dry-run, known-project lists larger than a pipe buffer)
+- `--prune` (orphaned folders, nothing to prune, dry-run, known-project lists larger than a pipe buffer, context directories untouched)
 - Empty path arguments and `--fix --from` without `--to` are refused before any write
+- Additional context directories: legacy encoded-path entries (move, dry run,
+  merge, nested projects, overlapping names, symlink and collision refusal,
+  rollback, `--fix`, `--remove`, pack/unpack, `--info`) and session-linked
+  context (stays in place on move, pack/unpack round trip, collisions, old
+  archives, unsafe archive entries, shared-session guard on `--remove`,
+  global shell snapshots, `--info`), shared encoded root names, large session
+  lists, fake transcripts and unpack rollback
 
 Continuous integration runs the suite on Ubuntu, macOS, and Windows (Git Bash), plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.
 
