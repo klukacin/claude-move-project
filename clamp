@@ -1424,13 +1424,19 @@ remap_project_path() {
 # Print the exact project paths behind legacy pair $1 of a move or fix from
 # $2 to $3, one per line, as source/destination pairs. The root pair is
 # $2 -> $3. A nested pair follows a confirmed nested history folder: its
-# sources are the evidence paths (session cwd values and history.jsonl
-# projects) strictly under $2 that encode to the folder's name, each with
-# its remapped path under $3. Fails when a pair cannot be established: no
-# evidence path, or one whose remapped path does not encode to the pair's
-# destination name.
+# candidates are the evidence paths (session cwd values and history.jsonl
+# projects) strictly under $2 that encode to the folder's name. Current
+# evidence (indexed in history.jsonl or a directory on disk) wins; only
+# without it do the remaining cwd values count (a manual mv removed the
+# source), so an obsolete cwd never widens the exemption. The chosen
+# candidates must name one project (equal or the same directory, at the
+# source or the remapped destination, e.g. APFS case aliases) and each
+# remapped path under $3 must encode to the pair's destination name.
+# Fails otherwise: no candidate, an unmappable one or two projects.
 extra_pair_paths() {
-    local i="$1" old_path="$2" new_path="$3" name projects path mapped found=false
+    local i="$1" old_path="$2" new_path="$3" name projects path mapped k
+    local current="" fallback="" chosen
+    local src=() dst=()
     if [[ "${EXTRA_KIND[$i]}" == root ]]; then
         printf '%s\n' "$old_path" "$new_path"
         return 0
@@ -1445,12 +1451,28 @@ extra_pair_paths() {
         if same_project_path "$path" "$old_path"; then
             continue
         fi
+        if _list_has "$projects" "$path" || [[ -d "$path" ]]; then
+            current="${current}${current:+$'\n'}${path}"
+        else
+            fallback="${fallback}${fallback:+$'\n'}${path}"
+        fi
+    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
+    chosen="${current:-$fallback}"
+    [[ -n "$chosen" ]] || return 1
+    while IFS= read -r path; do
         mapped=$(remap_project_path "$path" "$old_path" "$new_path") || return 1
         same_encoded_entry "$(encode_path "$mapped")" "${EXTRA_DST[$i]}" || return 1
-        printf '%s\n' "$path" "$mapped"
-        found=true
-    done < <({ folder_cwds "$PROJECTS_DIR/$name"; printf '%s\n' "$projects"; } | sort -u)
-    [[ "$found" == true ]]
+        src+=("$path")
+        dst+=("$mapped")
+    done <<< "$chosen"
+    for ((k = 1; k < ${#src[@]}; k++)); do
+        if ! same_project_path "${src[$k]}" "${src[0]}" && ! same_project_path "${dst[$k]}" "${dst[0]}"; then
+            return 1
+        fi
+    done
+    for ((k = 0; k < ${#src[@]}; k++)); do
+        printf '%s\n' "${src[$k]}" "${dst[$k]}"
+    done
 }
 
 # Refuse the legacy plan before anything is changed: symlinked directories,
