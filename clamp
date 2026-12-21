@@ -13,9 +13,9 @@
 set -euo pipefail
 
 VERSION="1.4.2"
-CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-PROJECTS_DIR="$CLAUDE_DIR/projects"
-HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-${HOME:+${HOME}/.claude}}"
+PROJECTS_DIR="${CLAUDE_DIR:+$CLAUDE_DIR/projects}"
+HISTORY_FILE="${CLAUDE_DIR:+$CLAUDE_DIR/history.jsonl}"
 
 # Operation mode: move (default), remove, pack, unpack, list, fix, verify, prune, info
 OPERATION="move"
@@ -466,6 +466,8 @@ rewrite_paths_in_session_jsonls() {
         folders+=("$PROJECTS_DIR/$NEW_ENCODED")
     fi
 
+    # Bash 3.2 treats an empty array expansion as unbound under set -u.
+    [[ ${#folders[@]} -gt 0 ]] || return 0
     TRANSCRIPT_BACKUP_DIR=$(mktemp -d)
     marker="__clamp_${TRANSCRIPT_BACKUP_DIR##*/}_"
     find "${folders[@]}" -type f -name '*.jsonl' -print0 > "$TRANSCRIPT_BACKUP_DIR/files"
@@ -2839,6 +2841,11 @@ execute_fix_explicit() {
     echo "  cd $new_path && claude --continue"
 }
 
+# Only pass a listed line number to sed. Bash arithmetic evaluates names in input.
+valid_selection() {
+    [[ "$1" =~ ^[1-9][0-9]*$ && ${#1} -le ${#2} && "$1" -le "$2" ]]
+}
+
 # Fix with auto-detected old path from a new path
 execute_fix_detect_old() {
     local new_path="$1"
@@ -2897,16 +2904,16 @@ execute_fix_detect_old() {
             log_info "Using first match (--force)"
             execute_fix_explicit "$first_candidate" "$new_path"
         else
-            read -p "Select which to fix (1-$candidate_count): " -r
-            local idx=$((REPLY))
-            local selected
-            selected=$(echo "$candidates" | sed -n "${idx}p")
-            if [[ -n "$selected" ]]; then
-                execute_fix_explicit "$selected" "$new_path"
-            else
+            local choice=""
+            read -p "Select which to fix (1-$candidate_count): " -r choice || true
+            choice=$(printf '%s' "$choice" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            if ! valid_selection "$choice" "$candidate_count"; then
                 log_error "Invalid selection"
                 return 1
             fi
+            local selected
+            selected=$(echo "$candidates" | sed -n "${choice}p")
+            execute_fix_explicit "$selected" "$new_path"
         fi
     fi
 }
@@ -2920,9 +2927,9 @@ execute_fix_auto() {
     local broken_paths=""
     local broken_count=0
     local seen=""
+    local unique_projects=""
 
     if [[ -f "$HISTORY_FILE" ]]; then
-        local unique_projects
         unique_projects=$(_extract_history_projects)
         if [[ -n "$unique_projects" ]]; then
             while IFS= read -r proj_path; do
@@ -2946,25 +2953,32 @@ execute_fix_auto() {
         done <<< "$unique_projects"
     fi
 
+    # Encoded folder names are lossy. Report them without guessing a source path.
+    local has_orphans=false
     if [[ -d "$PROJECTS_DIR" ]]; then
+        local session_dir encoded
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
-            local encoded
-            encoded=$(basename "$session_dir")
-            # Only flag as orphaned if no history entry maps to this folder
-            if ! _list_has "$known_encoded" "$encoded" && ! _list_has "$seen" "(orphaned:$encoded)"; then
-                seen="${seen}${seen:+$'\n'}(orphaned:$encoded)"
-                # We can't reliably decode the path, so just note it
-                broken_paths="${broken_paths}${broken_paths:+$'\n'}(orphaned session: $PROJECTS_DIR/$encoded)"
-                ((broken_count++)) || true
+            encoded="${session_dir%/}"
+            encoded="${encoded##*/}"
+            if ! _list_has "$known_encoded" "$encoded"; then
+                if [[ "$has_orphans" == false ]]; then
+                    log_warn "Orphaned session folders (no matching history entry):"
+                    has_orphans=true
+                fi
+                printf '  %s\n' "${session_dir%/}"
             fi
         done
     fi
 
-    if [[ $broken_count -eq 0 ]]; then
+    if [[ "$has_orphans" == true ]]; then
+        echo "To reconnect a moved project: clamp --fix --from <original-path> --to <new-path>"
+        echo "To review these sessions without deleting them: clamp --prune --dry-run"
+        echo ""
+    elif [[ $broken_count -eq 0 ]]; then
         log_success "No broken references found. Everything looks good!"
-        return 0
     fi
+    [[ $broken_count -gt 0 ]] || return 0
 
     echo -e "${YELLOW}Found $broken_count broken reference(s):${NC}"
     echo ""
@@ -2987,7 +3001,11 @@ execute_fix_auto() {
         bp_grandparent=$(path_dirname "$bp_parent")
 
         # Look in parent directory and grandparent directory
-        for search_dir in "$bp_parent" "$bp_grandparent" "$HOME" "$HOME/Documents" "$HOME/Projects" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace"; do
+        local search_dirs=("$bp_parent" "$bp_grandparent")
+        if [[ -n "${HOME:-}" ]]; then
+            search_dirs+=("$HOME" "$HOME/Documents" "$HOME/Projects" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace")
+        fi
+        for search_dir in "${search_dirs[@]}"; do
             if [[ -d "$search_dir" ]]; then
                 while IFS= read -r match; do
                     [[ -d "$match" ]] || continue
@@ -3042,10 +3060,16 @@ execute_fix_auto() {
                 ((i++)) || true
             done <<< "$matches"
             if [[ "$DRY_RUN" != true && "$FORCE" != true ]]; then
-                read -p "    Select match (1-$match_count, or Enter to skip): " -r
-                if [[ -n "$REPLY" ]]; then
+                local choice=""
+                read -p "    Select match (1-$match_count, or Enter to skip): " -r choice || true
+                choice=$(printf '%s' "$choice" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+                if [[ -n "$choice" ]]; then
+                    if ! valid_selection "$choice" "$match_count"; then
+                        log_error "Invalid selection"
+                        return 1
+                    fi
                     local selected
-                    selected=$(echo "$matches" | sed -n "${REPLY}p")
+                    selected=$(echo "$matches" | sed -n "${choice}p")
                     if [[ -n "$selected" ]]; then
                         execute_fix_explicit "$bp" "$selected" true
                         ((fixed++)) || true
@@ -3105,6 +3129,10 @@ main() {
         exit 0
     fi
     parse_args "$@"
+    if [[ -z "$CLAUDE_DIR" ]]; then
+        echo "Set CLAUDE_CONFIG_DIR or HOME to locate Claude Code data." >&2
+        exit 1
+    fi
     if [[ "$PATH_ENCODING" == windows ]]; then
         CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")")
         PROJECTS_DIR="$CLAUDE_DIR/projects"
