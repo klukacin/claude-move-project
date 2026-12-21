@@ -2279,6 +2279,35 @@ fs_is_case_insensitive() {
     return $result
 }
 
+# Return 0 only if the filesystem folds U+017F (ſ) to ASCII 's' (APFS does;
+# Linux ext4 and Windows NTFS do not).
+fs_folds_long_s() {
+    local long_s probe result=1
+    long_s=$(printf '\305\277')
+    probe="$TEST_DIR/.clamp-fs-s"
+    : > "$probe" || return 1
+    if [[ -e "$TEST_DIR/.clamp-fs-${long_s}" && "$probe" -ef "$TEST_DIR/.clamp-fs-${long_s}" ]]; then
+        result=0
+    fi
+    rm -f "$probe"
+    return $result
+}
+
+# Return 0 only if the filesystem normalizes NFC (U+00E9) and NFD (e + U+0301)
+# to one entry (APFS does; Linux ext4 and Windows NTFS do not).
+fs_normalizes_nfc_nfd() {
+    local nfc nfd probe result=1
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+    probe="$TEST_DIR/.clamp-fs-${nfc}"
+    : > "$probe" || return 1
+    if [[ -e "$TEST_DIR/.clamp-fs-${nfd}" && "$probe" -ef "$TEST_DIR/.clamp-fs-${nfd}" ]]; then
+        result=0
+    fi
+    rm -f "$probe"
+    return $result
+}
+
 test_move_case_alias_child_overlaps_child() {
     # proj -> proj-V2: proj/sub moves to the name proj-V2/sub, which on a
     # case-insensitive filesystem is the folder of proj/v2/sub
@@ -6063,7 +6092,7 @@ test_context_unpack_unicode_long_s_aliases() {
         fi
 
         if [[ "$variant" == dup-sessions ]]; then
-            if fs_is_case_insensitive; then
+            if fs_folds_long_s; then
                 before=$(snapshot_tree "$TEST_DIR")
                 for mode in --dry-run -f; do
                     status=0
@@ -6115,7 +6144,7 @@ test_context_unpack_unicode_nfc_nfd_collision() {
     stage_tar -rf "session-context/file-history/$CTX_A/$nfd" || return 1
     finish_fixture_archive || return 1
 
-    if fs_is_case_insensitive; then
+    if fs_normalizes_nfc_nfd; then
         before=$(snapshot_tree "$TEST_DIR")
         for mode in --dry-run -f; do
             status=0
@@ -6272,7 +6301,7 @@ test_context_unpack_pax_nested_sessions_and_dir_prefix_collisions() {
         esac
         finish_fixture_archive || return 1
 
-        if fs_is_case_insensitive; then
+        if fs_normalizes_nfc_nfd; then
             before=$(snapshot_tree "$TEST_DIR")
             for mode in --dry-run -f; do
                 status=0
@@ -6397,7 +6426,7 @@ test_context_unpack_escaped_newline_pair_does_not_mask_collision() {
     (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-${long_s}.jsonl") || return 1
     finish_fixture_archive || return 1
 
-    if fs_is_case_insensitive; then
+    if fs_folds_long_s; then
         before=$(snapshot_tree "$TEST_DIR")
         for mode in --dry-run -f; do
             status=0
@@ -6502,7 +6531,7 @@ test_context_unpack_pax_size_override_does_not_truncate_raw_check() {
             print "\0" x 1024;
         ' "$old" "$CTX_A" "$variant" | gzip -c > "$archive" || return 1
 
-        if fs_is_case_insensitive; then
+        if { [[ "$variant" == nested-sessions ]] && fs_folds_long_s; } || { [[ "$variant" != nested-sessions ]] && fs_normalizes_nfc_nfd; }; then
             before=$(snapshot_tree "$TEST_DIR")
             for mode in --dry-run -f; do
                 status=0
@@ -6593,10 +6622,13 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
     reset_unpack_fixture
     rm -rf "$safe_bin"
     mkdir -p "$safe_bin"
-    for tool in bash sh tar gzip sed awk grep cat cp mv rm mkdir rmdir mktemp find wc tr cut paste comm sort head tail basename dirname readlink du ls date ln chmod env stat touch xargs sleep uname; do
+    for tool in bash sh tar gzip sed awk grep cat cp mv rm mkdir rmdir mktemp find wc tr cut paste comm sort head tail basename dirname readlink du ls date ln chmod env stat touch xargs sleep uname cygpath; do
         bin_path=$(command -v "$tool" 2>/dev/null || true)
         if [[ -n "$bin_path" && "$bin_path" == /* ]]; then
-            ln -s "$bin_path" "$safe_bin/$tool" 2>/dev/null || true
+            if ! ln -s "$bin_path" "$safe_bin/$tool" 2>/dev/null; then
+                printf '#!%s\nexec "%s" "$@"\n' "$BASH" "$bin_path" > "$safe_bin/$tool"
+                chmod +x "$safe_bin/$tool"
+            fi
         fi
     done
 
@@ -6622,7 +6654,7 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
         before=$(snapshot_tree "$TEST_DIR")
         for mode in --dry-run -f; do
             status=0
-            output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$pax_arc" "$new" -p "$mode" 2>&1) || status=$?
+            output=$(PATH="$safe_bin" "$BASH" "$SCRIPT" --unpack "$pax_arc" "$new" -p "$mode" 2>&1) || status=$?
             if [[ "$status" -ne 1 ]]; then
                 printf '%s\n' "$output"
                 echo "  Assertion failed: [no-perl pax $mode] expected exit 1 on APFS, got $status"
@@ -6634,11 +6666,11 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
             assert_not_exists "$TEST_DIR/work/deep" \
                 "[no-perl pax $mode] --parents must not create parents on refusal" || return 1
         done
-        output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$ascii_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        output=$(PATH="$safe_bin" "$BASH" "$SCRIPT" --unpack "$ascii_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" plain \
             "[no-perl ascii] Plain ASCII archive should still unpack without perl" || return 1
     else
-        output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$pax_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        output=$(PATH="$safe_bin" "$BASH" "$SCRIPT" --unpack "$pax_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
             "[no-perl linux] Should restore NFC file" || return 1
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
