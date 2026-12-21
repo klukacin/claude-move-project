@@ -150,13 +150,20 @@ commits each fix before the next, so rollback covers only the fix in progress.
   already drops entries that contain a symlink. `--unpack`:
   - `validate_unpack` calls `prepare_unpack_snapshot` before any write
     (and defers `--parents` `mkdir -p` until `execute_unpack`, also
-    refusing an archive or extracted `TEMP_DIR` located lexically or
-    physically through symlinks inside a `--force` destination or a session
-    folder that `unpack_will_replace_sessions` confirms will be replaced).
+    refusing an archive located lexically or physically through symlinks
+    inside a `--force` destination or a session folder that
+    `unpack_will_replace_sessions` confirms will be replaced; `TEMP_DIR` is
+    canonicalized first, so physically nested directories and
+    inward-pointing symlinks are refused while outward-pointing symlinks
+    whose physical extraction directory survives outside deleted targets
+    are accepted).
     It copies `ARCHIVE_PATH` to a private snapshot (canonicalizing both
-    `UNPACK_SNAPSHOT` and `TEMP_DIR` via `resolve_physical_path` so
+    `UNPACK_SNAPSHOT` and `TEMP_DIR` via `resolve_physical_path` — using
+    `parent_dir_exact` so trailing newlines in parent paths survive — so
     deleting a target with `--force` cannot invalidate indirect `TMPDIR`
-    paths such as `../scratch` or symlinked intermediate hops), reads `tar -tz` once
+    paths such as `../scratch` or symlinked intermediate hops;
+    `create_transcript_backup_dir` likewise uses `parent_dir_exact` and is
+    pre-created in `execute_unpack` before backup or `--force` deletions), reads `tar -tz` once
     and checks `manifest.json`, runs `check_archive_case_collisions`
     reusing that listing (via `unpack_fs_is_case_insensitive` /
     `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
@@ -169,7 +176,9 @@ commits each fix before the next, so rollback covers only the fix in progress.
     requires an exact real `project/` directory before any destructive
     step, refuses non-ASCII paths outside `project/` conservatively when
     `TEMP_DIR` is case-sensitive while `$PROJECTS_DIR` or `$CLAUDE_DIR` is
-    case-insensitive (`_listing_has_non_ascii_non_project`), checks raw tar member paths (`archive_raw_member_paths`, honoring
+    case-insensitive (`_listing_has_non_ascii_non_project` and
+    `_extracted_has_non_ascii_non_project` so materialized AppleDouble
+    sidecars are also checked), checks raw tar member paths (`archive_raw_member_paths`, honoring
     PAX `size=` overrides, escaping `\`, CR and LF reversibly, avoiding
     `bsdtar` NFD normalization of PAX `path=` records, skipping AppleDouble
     `._*` headers and checking completeness against non-AppleDouble

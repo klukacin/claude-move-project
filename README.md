@@ -376,12 +376,15 @@ What each operation does:
   `--dry-run` shows what would be restored: validation copies the archive to
   a private snapshot (canonicalized to a physical path), checks that an exact `project/` directory exists,
   classifies and extracts it once, and reuses that exact snapshot and
-  classification through confirmation and restore. An archive or temporary
-  extraction directory (`TMPDIR`) located (directly or through a symlink)
-  inside a destination or session directory
-  that `--force` will actually remove is refused before anything is deleted;
-  an archive inside an untouched session folder (when the archive's
-  `sessions/` is empty) is left alone. If
+  classification through confirmation and restore. An archive located
+  (lexically or physically through a symlink) inside a destination or session
+  directory that `--force` will actually remove is refused before anything is
+  deleted; an archive inside an untouched session folder (when the archive's
+  `sessions/` is empty) is left alone. The temporary extraction directory
+  (`TMPDIR`) is canonicalized to its physical path first, so physically nested
+  directories and inward-pointing symlinks into a deleted target are refused,
+  while an outward-pointing symlink (such as `TMPDIR="$new/link"` pointing
+  outside) whose canonical extraction directory survives is accepted. If
   the unpack fails later, the restored entries and any context directories
   it created are removed again. Archives made by older clamp versions unpack
   as before.
@@ -412,7 +415,9 @@ with non-ASCII or backslash-escaped paths outside `project/` require `perl`
 and `gzip` to verify raw member names, and are refused if either is absent;
 when extracting on a case-sensitive temp directory for a case-insensitive
 destination, non-ASCII paths outside `project/` are refused conservatively
-unless `TMPDIR` is set on the destination filesystem),
+— inspecting both archive listings and extracted non-`project/` files,
+including materialized AppleDouble sidecars — unless `TMPDIR` is set on the
+destination filesystem),
 and exact directory entry lookups ignore
 aliases of canonical folders. On a case-sensitive
 filesystem all distinct names are restored (multiply hard-linked pairs
