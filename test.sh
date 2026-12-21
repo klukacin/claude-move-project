@@ -5991,6 +5991,140 @@ test_path_is_or_under_preserves_lf_sibling() {
     rm -rf "$sib" "$sib_lf"
 }
 
+# QA v12 P1 + P2-1: project destinations containing a literal newline must be
+# refused before any write (including when the archive sits inside the selected
+# LF directory or when the child directory does not exist yet), while unpacking
+# an archive from an LF sibling into the plain sibling still succeeds.
+test_unpack_rejects_lf_destination_and_preserves_siblings() {
+    local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/new"
+    local selected old_enc plain_enc selected_enc child_enc archive output status
+    selected="${plain}"$'\n'
+    old_enc=$(encode_path "$old")
+    plain_enc=$(encode_path "$plain")
+    selected_enc=$(encode_path "$selected")
+    child_enc=$(encode_path "$plain/child")
+    archive="$selected/a.claudepack"
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$selected"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+
+    mkdir -p "$selected"
+    output=$("$SCRIPT" --pack "$old" "$archive" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    mkdir -p "$plain" "$MOCK_CLAUDE_DIR/projects/$plain_enc" "$MOCK_CLAUDE_DIR/projects/$selected_enc"
+    echo keep-plain > "$plain/keep.txt"
+    echo keep-selected > "$selected/keep.txt"
+    echo keep-plain-sess > "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt"
+    echo keep-selected-sess > "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt"
+
+    # P1 reverse case: archive inside selected LF dir, destination is selected LF dir
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$("$SCRIPT" --unpack "$archive" "$selected" "$mode" -f 2>&1) || status=$?
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$selected" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "LF destination ($mode) must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_output_has "$output" "cannot contain a newline" "LF destination ($mode) refusal must mention newline" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "Plain sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$selected/keep.txt" 2>/dev/null)" keep-selected "Selected sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt" 2>/dev/null)" keep-plain-sess "Plain session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt" 2>/dev/null)" keep-selected-sess "Selected session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_exists "$archive" "Archive inside LF dir must stay intact" || { rm -rf "$selected"; return 1; }
+    done
+
+    # P2-1 unpack: absent child under LF dir must not touch plain/child decoy
+    mkdir -p "$plain/child" "$MOCK_CLAUDE_DIR/projects/$child_enc"
+    echo keep-child > "$plain/child/keep.txt"
+    echo keep-child-sess > "$MOCK_CLAUDE_DIR/projects/$child_enc/keep.txt"
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$("$SCRIPT" --unpack "$archive" "$selected/child" "$mode" -f 2>&1) || status=$?
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$selected/child" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "Absent LF-parent unpack ($mode) must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_output_has "$output" "cannot contain a newline" "Absent LF-parent unpack ($mode) refusal must mention newline" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/child/keep.txt" 2>/dev/null)" keep-child "Plain child sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$child_enc/keep.txt" 2>/dev/null)" keep-child-sess "Plain child session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_not_exists "$selected/child" "Absent LF child must not be created" || { rm -rf "$selected"; return 1; }
+    done
+
+    # Control: archive inside LF sibling unpacked to plain sibling must succeed
+    output=$("$SCRIPT" --unpack "$archive" "$plain" --dry-run -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "Control dry-run must keep plain sentinel" || { rm -rf "$selected"; return 1; }
+    output=$("$SCRIPT" --unpack "$archive" "$plain" -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$plain/README.md" 2>/dev/null)" orig-marker "Control unpack must restore plain marker" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$plain")\"}" "Control unpack must rewrite plain cwd" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$selected/keep.txt" 2>/dev/null)" keep-selected "Control unpack must leave LF sibling intact" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt" 2>/dev/null)" keep-selected-sess "Control unpack must leave LF session intact" || { rm -rf "$selected"; return 1; }
+    assert_exists "$archive" "Control unpack must leave archive in LF sibling intact" || { rm -rf "$selected"; return 1; }
+    rm -rf "$selected"
+}
+
+# QA v12 P2-1 pack: --pack -f to an absent file under an LF-ending parent
+# directory must write the LF output file and leave a decoy under the plain
+# sibling untouched.
+test_pack_force_absent_lf_parent_preserves_plain_decoy() {
+    local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/out" lf_dir old_enc output listing
+    lf_dir="${plain}"$'\n'
+    old_enc=$(encode_path "$old")
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$lf_dir"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc" "$plain" "$lf_dir"
+    echo orig-data > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    echo decoy-sentinel > "$plain/output.claudepack"
+
+    output=$("$SCRIPT" --pack "$old" "$lf_dir/output.claudepack" -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir"; return 1; }
+    assert_exists "$lf_dir/output.claudepack" "Packed archive must be created under LF parent" || { rm -rf "$lf_dir"; return 1; }
+    listing=$(tar -tzf "$lf_dir/output.claudepack" 2>&1) || { printf '%s\n' "$listing"; rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$listing" "manifest.json" "Packed archive must contain manifest.json" || { rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$listing" "project/README.md" "Packed archive must contain project/README.md" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$plain/output.claudepack" 2>/dev/null)" decoy-sentinel "Plain sibling decoy file must stay untouched" || { rm -rf "$lf_dir"; return 1; }
+    rm -rf "$lf_dir"
+}
+
+# QA v12 P2-2: dir_is_case_insensitive must preserve trailing LF bytes when
+# toggling ASCII case on the first eligible entry and on the directory name,
+# while still skipping ambiguous hard-linked pairs on case-sensitive filesystems.
+test_dir_is_case_insensitive_preserves_lf_names() {
+    local base="$TEST_DIR/ci-lf" want got
+    rm -rf "$base"
+    mkdir -p "$base/only-lf" "$base/"$'empty\n'
+    : > "$base/only-lf/"$'!a\n'
+
+    want=0
+    bash -c 'source "$1"; dir_is_case_insensitive "$2" probe' _ "$SCRIPT" "$base" || want=$?
+
+    got=0
+    bash -c 'source "$1"; dir_is_case_insensitive "$2"' _ "$SCRIPT" "$base/only-lf" || got=$?
+    assert_eq "$got" "$want" "Single LF-ending entry must match filesystem case sensitivity" || { rm -rf "$base"; return 1; }
+
+    got=0
+    bash -c 'source "$1"; dir_is_case_insensitive "$2"' _ "$SCRIPT" "$base/"$'empty\n' || got=$?
+    assert_eq "$got" "$want" "Empty LF-ending dir must match filesystem case sensitivity" || { rm -rf "$base"; return 1; }
+
+    if [[ "$want" -eq 1 ]]; then
+        mkdir -p "$base/hl-lf"
+        : > "$base/hl-lf/"$'!a\n'
+        ln "$base/hl-lf/"$'!a\n' "$base/hl-lf/"$'!A\n'
+        got=0
+        bash -c 'source "$1"; dir_is_case_insensitive "$2"' _ "$SCRIPT" "$base/hl-lf" || got=$?
+        assert_eq "$got" 1 "Hard-linked LF pair on case-sensitive FS must be skipped as ambiguous" || { rm -rf "$base"; return 1; }
+    fi
+    rm -rf "$base"
+}
+
 # QA v9 P3: snapshot_tree must detect content changes inside filenames ending
 # with a literal newline and produce zero stderr.
 test_snapshot_tree_detects_lf_filename_change() {
@@ -6249,6 +6383,10 @@ main() {
         # QA v11 regressions (issue #5)
         test_context_unpack_force_lf_transcript_parent_dir
         test_path_is_or_under_preserves_lf_sibling
+        # QA v12 regressions (issue #5)
+        test_unpack_rejects_lf_destination_and_preserves_siblings
+        test_pack_force_absent_lf_parent_preserves_plain_decoy
+        test_dir_is_case_insensitive_preserves_lf_names
     )
 
     # Run specific test or all tests
