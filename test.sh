@@ -3213,13 +3213,16 @@ EOF
 
 # Write a .claudepack archive from a staging directory
 write_archive() {
-    local stage="$1" archive="$2" original="$3"
+    local stage="$1" archive="$2" original="$3" built
     write_manifest "$stage" "$original"
     local members=(manifest.json project sessions history-entries.jsonl)
     [[ -d "$stage/session-context" ]] && members+=(session-context)
     [[ -d "$stage/extra-dirs" ]] && members+=(extra-dirs)
-    (cd "$stage" && tar -czf "../$(basename "$archive")" "${members[@]}")
-    mv "$(dirname "$stage")/$(basename "$archive")" "$archive"
+    (cd "$stage" && tar -czf "../$(basename "$archive")" "${members[@]}") || return 1
+    built="$(dirname "$stage")/$(basename "$archive")"
+    if [[ ! "$built" -ef "$archive" ]]; then
+        mv "$built" "$archive" || return 1
+    fi
 }
 
 # Stage the minimal parts of a pre-context archive for session A
@@ -5648,7 +5651,7 @@ test_context_unpack_mixed_fs_non_ascii_guard() {
     rm -rf "$st/sessions/$CTX_A"
     mkdir -p "$st/session-context/debug"
     echo plain > "$st/session-context/debug/$CTX_A.txt"
-    write_archive "$st" "$a_arc" "$old"
+    write_archive "$st" "$a_arc" "$old" || return 1
 
     # Simulate case-sensitive temp probe + case-insensitive destination
     status=0
@@ -5710,18 +5713,18 @@ test_context_unpack_force_resolves_indirect_tmpdir() {
         return 0
     fi
 
-    for variant in dotdot-dest link-in-dest link-in-session; do
+    for variant in dotdot-dest link-in-dest link-in-session outward-link-in-dest; do
         reset_unpack_fixture
         rm -rf "$TEST_DIR/scratch" "$TEST_DIR/outside" "$TEST_DIR/tmp-link"
         mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc" "$TEST_DIR/scratch" "$TEST_DIR/outside"
         echo keep-dest > "$new/keep.txt"
         echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
         stage_minimal_archive "$st" "$old"
-        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$st/sessions/$CTX_A.jsonl"
         echo ok > "$st/project/ok.txt"
         mkdir -p "$st/session-context/debug"
         echo low > "$st/session-context/debug/$CTX_A.txt"
-        write_archive "$st" "$archive" "$old"
+        write_archive "$st" "$archive" "$old" || return 1
 
         case "$variant" in
             dotdot-dest)
@@ -5738,14 +5741,172 @@ test_context_unpack_force_resolves_indirect_tmpdir() {
                 make_test_symlink "$MOCK_CLAUDE_DIR/projects/$new_enc/link" "$TEST_DIR/tmp-link" || return $?
                 scratch="$TEST_DIR/tmp-link"
                 ;;
+            outward-link-in-dest)
+                make_test_symlink "$TEST_DIR/outside" "$new/link" || return $?
+                scratch="$new/link"
+                ;;
         esac
+        output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "[$variant] Dry run must keep destination sentinel" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt" 2>/dev/null)" keep-sess "[$variant] Dry run must keep session sentinel" || return 1
         output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_lacks "$output" "Rollback" "[$variant] Successful unpack must not trigger rollback" || return 1
         assert_eq "$(cat "$new/ok.txt" 2>/dev/null)" ok "[$variant] Project should unpack cleanly" || return 1
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low "[$variant] Context should restore cleanly" || return 1
-        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' "[$variant] Transcript should restore cleanly" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "[$variant] Transcript should rewrite cleanly" || return 1
         leaked=$(find "$TEST_DIR/work/scratch" "$TEST_DIR/scratch" "$TEST_DIR/outside" -mindepth 1 -maxdepth 1 2>/dev/null)
         assert_eq "$leaked" "" "[$variant] No extracted TEMP_DIR should leak" || return 1
     done
+}
+
+# QA v10 P2-1: trailing LF in TMPDIR's physical directory must survive when
+# creating TRANSCRIPT_BACKUP_DIR so --force transcript rewriting never fails
+# after deleting the existing destination and session directories.
+test_context_unpack_force_lf_tmpdir_transcript_rewrite() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" new_enc probe output scratch tmp_link leaked
+    new_enc=$(encode_path "$new")
+
+    # Part A: helper contract runs on all platforms
+    output=$(bash -c '
+        source "$1"
+        check() {
+            parent_dir_exact "$1"
+            if [[ "$REPLY" != "$2" ]]; then
+                printf "FAIL %q: got %q want %q\n" "$1" "$REPLY" "$2"
+                exit 1
+            fi
+        }
+        check "$2" "$3"
+        check "/tmp.XXXXXX" "/"
+        check "/" "/"
+        check "C:/tmp.XXXXXX" "C:/"
+        check "C:/" "C:/"
+    ' _ "$SCRIPT" $'/home/nl/scratch\n/tmp.XXXXXX' $'/home/nl/scratch\n' 2>&1) || { printf '%s\n' "$output"; return 1; }
+
+    # Part B: end-to-end CLI check wherever mktemp honors TMPDIR
+    reset_unpack_fixture
+    scratch="$TEST_DIR/"$'scratch\n'
+    tmp_link="$TEST_DIR/tmp-lf"
+    rm -rf "$scratch" "$tmp_link"
+    mkdir -p "$scratch"
+    probe=$(TMPDIR="$scratch" mktemp -d)
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ "$probe" != "$scratch"/* ]]; then
+        log_skip "Platform mktemp ignored TMPDIR override"
+        return 0
+    fi
+
+    mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc"
+    echo keep-dest > "$new/keep.txt"
+    echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+    make_test_symlink "$scratch" "$tmp_link" || return $?
+    stage_minimal_archive "$st" "$old"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$st/sessions/$CTX_A.jsonl"
+    echo ok > "$st/project/ok.txt"
+    mkdir -p "$st/session-context/debug"
+    echo low > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$archive" "$old" || return 1
+
+    output=$(TMPDIR="$tmp_link" "$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "Dry run must keep destination sentinel" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt" 2>/dev/null)" keep-sess "Dry run must keep session sentinel" || return 1
+
+    output=$(TMPDIR="$tmp_link" "$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "Rollback" "LF TMPDIR unpack must not trigger rollback" || return 1
+    assert_eq "$(cat "$new/ok.txt" 2>/dev/null)" ok "Project should unpack cleanly with LF TMPDIR" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low "Context should restore cleanly with LF TMPDIR" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "Transcript cwd should rewrite cleanly with LF TMPDIR" || return 1
+    leaked=$(find "$scratch" -mindepth 1 2>/dev/null)
+    assert_eq "$leaked" "" "No temporary directories should leak in LF scratch dir" || return 1
+}
+
+# QA v10 P2-2: AppleDouble sidecars (._s and ._ſ) materialized on a
+# case-sensitive temp dir must be caught by the mixed-filesystem guard before
+# preview completes or any target write occurs.
+test_context_unpack_mixed_fs_appledouble_sidecars() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/new" st="$TEST_DIR/stage"
+    local u_arc="$TEST_DIR/apple-unicode.claudepack" a_arc="$TEST_DIR/apple-ascii.claudepack"
+    local probe_out="$TEST_DIR/probe-out" sample_u="$TEST_DIR/sample-u" sample_a="$TEST_DIR/sample-a"
+    local long_s status output
+    long_s=$(printf '\305\277')
+    reset_unpack_fixture
+
+    # Part A: helper contract runs on all platforms
+    rm -rf "$sample_u" "$sample_a"
+    mkdir -p "$sample_u/project" "$sample_u/sessions/$CTX_A/subagents"
+    echo ok > "$sample_u/project/README.md"
+    printf '\000\005\026\007stub' > "$sample_u/sessions/$CTX_A/subagents/._${long_s}"
+    mkdir -p "$sample_a/project" "$sample_a/sessions/$CTX_A/subagents"
+    printf 'ok\n' > "$sample_a/project/caf$(printf '\303\251').txt"
+    printf '\000\005\026\007stub' > "$sample_a/sessions/$CTX_A/subagents/._s"
+    echo ok > "$sample_a/sessions/$CTX_A/subagents/"$'line\nbreak'
+
+    status=0
+    output=$(bash -c 'source "$1"; _extracted_has_non_ascii_non_project "$2"' _ "$SCRIPT" "$sample_u" 2>&1) || status=$?
+    assert_eq "$status" 0 "Extracted non-ASCII AppleDouble sidecar must be detected" || { printf '%s\n' "$output"; return 1; }
+    status=0
+    output=$(bash -c 'source "$1"; _extracted_has_non_ascii_non_project "$2"' _ "$SCRIPT" "$sample_a" 2>&1) || status=$?
+    assert_eq "$status" 1 "Pure ASCII non-project entries (with project/ non-ASCII and LF name) must pass" || { printf '%s\n' "$output"; return 1; }
+
+    # Part B: simulated mixed-FS prepare_unpack_snapshot check when tar materializes AppleDouble
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/sessions/$CTX_A/subagents"
+    printf '\000\005\026\007stub1' > "$st/sessions/$CTX_A/subagents/._s"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -czf "$a_arc" manifest.json project sessions history-entries.jsonl) || return 1
+    printf '\000\005\026\007stub2' > "$st/sessions/$CTX_A/subagents/._${long_s}"
+    (cd "$st" && tar --format=pax -czf "$u_arc" manifest.json project sessions history-entries.jsonl) || return 1
+
+    rm -rf "$probe_out"
+    mkdir -p "$probe_out"
+    tar -xzf "$u_arc" -C "$probe_out" || return 1
+    if [[ -z "$(find "$probe_out/sessions/$CTX_A/subagents" -type f 2>/dev/null)" ]]; then
+        log_skip "Platform tar did not materialize AppleDouble sidecars"
+        return 0
+    fi
+
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$u_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 1 "Mixed-FS AppleDouble Unicode sidecars must be refused" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "case-sensitive temp directory and a case-insensitive destination" \
+        "Refusal should explain the mixed-filesystem guard" || return 1
+    assert_not_exists "$TEST_DIR/work/deep" "No parent directory may be created on AppleDouble refusal" || return 1
+
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$a_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 0 "Mixed-FS pure-ASCII AppleDouble control must still pass" || { printf '%s\n' "$output"; return 1; }
 }
 
 # QA v9 P3: snapshot_tree must detect content changes inside filenames ending
@@ -6000,6 +6161,9 @@ main() {
         test_context_unpack_mixed_fs_non_ascii_guard
         test_context_unpack_force_resolves_indirect_tmpdir
         test_snapshot_tree_detects_lf_filename_change
+        # QA v10 regressions (issue #5)
+        test_context_unpack_force_lf_tmpdir_transcript_rewrite
+        test_context_unpack_mixed_fs_appledouble_sidecars
     )
 
     # Run specific test or all tests
