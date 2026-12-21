@@ -2623,24 +2623,31 @@ exact_child_path() {
 # Resolve $1 to a physical absolute path (following symlinks on the final
 # component and all existing ancestors) for destructive --force guards.
 resolve_physical_path() {
-    local p="$1" depth=0 dir base link
+    local p="$1" depth=0 dir phys_dir base link
     while [[ -L "$p" && $depth -lt 40 ]]; do
         if link=$(readlink -n "$p" && printf x); then
             link="${link%x}"
         else
-            break
+            return 1
         fi
         if [[ "$link" == /* ]]; then
             p="$link"
         else
             parent_dir_exact "$p"
             dir="$REPLY"
+            if [[ -d "$dir" ]] && phys_dir=$(cd -P "$dir" 2>/dev/null && pwd -P && printf x); then
+                dir="${phys_dir%$'\nx'}"
+            fi
             p="${dir%/}/$link"
         fi
         depth=$((depth + 1))
     done
+    # Reject a symlink remaining at the depth limit (loop or >40 hops)
+    if [[ -L "$p" ]]; then
+        return 1
+    fi
     if [[ -d "$p" ]]; then
-        (cd -P "$p" 2>/dev/null && pwd -P) || get_absolute_path "$p"
+        (cd -P "$p" 2>/dev/null && pwd -P) || return 1
         return 0
     fi
     parent_dir_exact "$p"
@@ -2650,26 +2657,28 @@ resolve_physical_path() {
         if dir=$(cd -P "$dir" 2>/dev/null && pwd -P && printf x); then
             dir="${dir%$'\nx'}"
         else
-            dir=$(get_absolute_path "$dir" && printf x)
-            dir="${dir%$'\nx'}"
+            return 1
         fi
         printf '%s/%s\n' "${dir%/}" "$base"
         return 0
     fi
-    get_absolute_path "$p"
+    return 1
 }
 
 # Succeed if archive ($1 lexical abs, $2 physical abs) sits inside existing
 # target $3 (checked against both lexical and physical target paths).
 archive_inside_target() {
-    local archive_abs="$1" archive_phys="$2" target="$3" target_phys
+    local archive_abs="$1" archive_phys="$2" target="$3" target_phys=""
     [[ -e "$target" || -L "$target" ]] || return 1
-    target_phys=$(resolve_physical_path "$target" && printf x)
-    target_phys="${target_phys%$'\nx'}"
+    if target_phys=$(resolve_physical_path "$target" && printf x); then
+        target_phys="${target_phys%$'\nx'}"
+    else
+        target_phys=""
+    fi
     path_is_or_under "$archive_abs" "$target" || \
         path_is_or_under "$archive_phys" "$target" || \
-        path_is_or_under "$archive_abs" "$target_phys" || \
-        path_is_or_under "$archive_phys" "$target_phys"
+        { [[ -n "$target_phys" ]] && path_is_or_under "$archive_abs" "$target_phys"; } || \
+        { [[ -n "$target_phys" ]] && path_is_or_under "$archive_phys" "$target_phys"; }
 }
 
 # Shared predicate: will execute_unpack replace $PROJECTS_DIR/$NEW_ENCODED?
@@ -3000,7 +3009,11 @@ prepare_unpack_snapshot() {
     fi
 
     UNPACK_SNAPSHOT=$(mktemp)
-    snap_phys=$(resolve_physical_path "$UNPACK_SNAPSHOT")
+    if snap_phys=$(resolve_physical_path "$UNPACK_SNAPSHOT" && printf x); then
+        snap_phys="${snap_phys%$'\nx'}"
+    else
+        snap_phys=""
+    fi
     if [[ -n "$snap_phys" && -f "$snap_phys" && "$snap_phys" -ef "$UNPACK_SNAPSHOT" ]]; then
         UNPACK_SNAPSHOT="$snap_phys"
     fi
@@ -3083,7 +3096,11 @@ prepare_unpack_snapshot() {
     fi
 
     TEMP_DIR=$(mktemp -d)
-    temp_phys=$(resolve_physical_path "$TEMP_DIR")
+    if temp_phys=$(resolve_physical_path "$TEMP_DIR" && printf x); then
+        temp_phys="${temp_phys%$'\nx'}"
+    else
+        temp_phys=""
+    fi
     if [[ -n "$temp_phys" && -d "$temp_phys" && "$temp_phys" -ef "$TEMP_DIR" ]]; then
         TEMP_DIR="$temp_phys"
     fi
@@ -3223,9 +3240,12 @@ validate_unpack() {
     if [[ "$FORCE" == true ]]; then
         archive_abs=$(get_absolute_path "$ARCHIVE_PATH" && printf x)
         archive_abs="${archive_abs%$'\nx'}"
-        archive_phys=$(resolve_physical_path "$ARCHIVE_PATH" && printf x)
-        archive_phys="${archive_phys%$'\nx'}"
-        if [[ -z "$archive_phys" || ! -e "$archive_phys" || ! "$archive_phys" -ef "$ARCHIVE_PATH" ]]; then
+        if archive_phys=$(resolve_physical_path "$ARCHIVE_PATH" && printf x); then
+            archive_phys="${archive_phys%$'\nx'}"
+        else
+            archive_phys=""
+        fi
+        if [[ -z "$archive_phys" || -L "$archive_phys" || ! -e "$archive_phys" || ! "$archive_phys" -ef "$ARCHIVE_PATH" ]]; then
             log_error "Could not verify physical path of archive before --force deletion: $ARCHIVE_PATH"
             log_error "Refusing to unpack: nothing was changed"
             exit 1
@@ -3238,9 +3258,12 @@ validate_unpack() {
         fi
         temp_abs=$(get_absolute_path "$TEMP_DIR" && printf x)
         temp_abs="${temp_abs%$'\nx'}"
-        temp_phys=$(resolve_physical_path "$TEMP_DIR" && printf x)
-        temp_phys="${temp_phys%$'\nx'}"
-        if [[ -z "$temp_phys" || ! -d "$temp_phys" || ! "$temp_phys" -ef "$TEMP_DIR" ]]; then
+        if temp_phys=$(resolve_physical_path "$TEMP_DIR" && printf x); then
+            temp_phys="${temp_phys%$'\nx'}"
+        else
+            temp_phys=""
+        fi
+        if [[ -z "$temp_phys" || -L "$temp_phys" || ! -d "$temp_phys" || ! "$temp_phys" -ef "$TEMP_DIR" ]]; then
             log_error "Could not verify physical path of temporary extraction directory before --force deletion: $TEMP_DIR"
             log_error "Refusing to unpack: nothing was changed"
             exit 1
@@ -4951,9 +4974,13 @@ execute_fix_auto() {
         bp_grandparent="$REPLY"
 
         # Look in parent directory and grandparent directory
+        local sdir
         for search_dir in "$bp_parent" "$bp_grandparent" "$HOME" "$HOME/Documents" "$HOME/Projects" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace"; do
             if [[ -d "$search_dir" ]]; then
+                sdir="${search_dir%/}"
+                [[ -n "$sdir" ]] || sdir="/"
                 while IFS= read -r -d '' match; do
+                    [[ "${match##*/}" == "$bp_name" ]] || continue
                     if [[ "$match" == *$'\n'* ]]; then
                         skipped_lf=true
                         continue
@@ -4971,7 +4998,7 @@ execute_fix_auto() {
                         matches="${matches}${matches:+$'\n'}${match_abs}"
                         match_seen="${match_seen}${match_seen:+$'\n'}${match_abs}"
                     fi
-                done < <(find "$search_dir" -maxdepth 3 -type d -name "$bp_name" -print0 2>/dev/null)
+                done < <(find "$sdir" -maxdepth 3 -type d -print0 2>/dev/null)
             fi
         done
 
