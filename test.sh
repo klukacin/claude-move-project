@@ -2969,7 +2969,14 @@ test_fix_reports_partial_transcript_restore() {
     real_cp=$(command -v cp)
     cat > "$failbin/cp" <<WRAPPER
 #!/bin/sh
-case "\${2:-}" in
+src=""
+for arg in "\$@"; do
+    case "\$arg" in
+        -p|--) continue ;;
+        *) src="\$arg"; break ;;
+    esac
+done
+case "\$src" in
     */originals/*/blocked.jsonl) exit 1 ;;
 esac
 exec "$real_cp" "\$@"
@@ -5713,9 +5720,9 @@ test_context_unpack_force_resolves_indirect_tmpdir() {
         return 0
     fi
 
-    for variant in dotdot-dest link-in-dest link-in-session outward-link-in-dest; do
+    for variant in dotdot-dest link-in-dest link-in-session outward-link-in-dest outward-lf-sibling; do
         reset_unpack_fixture
-        rm -rf "$TEST_DIR/scratch" "$TEST_DIR/outside" "$TEST_DIR/tmp-link"
+        rm -rf "$TEST_DIR/scratch" "$TEST_DIR/outside" "$TEST_DIR/tmp-link" "$new"$'\n'
         mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc" "$TEST_DIR/scratch" "$TEST_DIR/outside"
         echo keep-dest > "$new/keep.txt"
         echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
@@ -5745,6 +5752,11 @@ test_context_unpack_force_resolves_indirect_tmpdir() {
                 make_test_symlink "$TEST_DIR/outside" "$new/link" || return $?
                 scratch="$new/link"
                 ;;
+            outward-lf-sibling)
+                mkdir -p "$new"$'\n'
+                make_test_symlink "$new"$'\n' "$new/link" || return $?
+                scratch="$new/link"
+                ;;
         esac
         output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
         assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "[$variant] Dry run must keep destination sentinel" || return 1
@@ -5755,8 +5767,12 @@ test_context_unpack_force_resolves_indirect_tmpdir() {
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low "[$variant] Context should restore cleanly" || return 1
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "[$variant] Transcript should rewrite cleanly" || return 1
         leaked=$(find "$TEST_DIR/work/scratch" "$TEST_DIR/scratch" "$TEST_DIR/outside" -mindepth 1 -maxdepth 1 2>/dev/null)
+        if [[ -d "$new"$'\n' ]]; then
+            leaked="${leaked}$(find "$new"$'\n' -mindepth 1 -maxdepth 1 2>/dev/null)"
+        fi
         assert_eq "$leaked" "" "[$variant] No extracted TEMP_DIR should leak" || return 1
     done
+    rm -rf "$new"$'\n'
 }
 
 # QA v10 P2-1: trailing LF in TMPDIR's physical directory must survive when
@@ -5907,6 +5923,72 @@ test_context_unpack_mixed_fs_appledouble_sidecars() {
         prepare_unpack_snapshot
     ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$a_arc" "$new" 2>&1) || status=$?
     assert_eq "$status" 0 "Mixed-FS pure-ASCII AppleDouble control must still pass" || { printf '%s\n' "$output"; return 1; }
+}
+
+# QA v11 P2: transcript backup under originals/ must preserve a trailing LF
+# in the transcript parent directory so --force unpack never fails after
+# deleting both existing target directories.
+test_context_unpack_force_lf_transcript_parent_dir() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new"
+    local old_enc new_enc archive="$TEST_DIR/nested-lf.claudepack" sub output nested_file
+    old_enc=$(encode_path "$old")
+    new_enc=$(encode_path "$new")
+
+    reset_unpack_fixture
+    rm -f "$archive"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A/subagents/"$'nested\n'
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    sub="$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A/subagents/"$'nested\n'
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$sub/entry.jsonl"
+
+    output=$("$SCRIPT" --pack "$old" "$archive" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc"
+    echo keep-dest > "$new/keep.txt"
+    echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$new/keep.txt" 2>/dev/null)" keep-dest "Dry run must keep destination sentinel" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt" 2>/dev/null)" keep-sess "Dry run must keep session sentinel" || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "Rollback" "LF transcript parent unpack must not trigger rollback" || return 1
+    assert_eq "$(cat "$new/README.md" 2>/dev/null)" orig-marker "Project marker should unpack cleanly" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "Root transcript cwd should rewrite cleanly" || return 1
+    nested_file="$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/"$'nested\n'"/entry.jsonl"
+    assert_eq "$(cat "$nested_file" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$new")\"}" "LF-parent nested transcript cwd should rewrite cleanly" || return 1
+}
+
+# QA v11 P3: path_is_or_under and resolve_absolute_path must preserve a
+# trailing LF in a sibling directory name so it is never confused with the
+# non-LF directory.
+test_path_is_or_under_preserves_lf_sibling() {
+    local sib="$TEST_DIR/sib" sib_lf="$TEST_DIR/"$'sib\n' output status
+    rm -rf "$sib" "$sib_lf"
+    mkdir -p "$sib" "$sib_lf"
+    if [[ "$sib" -ef "$sib_lf" ]]; then
+        rm -rf "$sib" "$sib_lf"
+        echo "  Assertion failed: sib and sib+LF unexpectedly share an inode"
+        return 1
+    fi
+    : > "$sib_lf/arc.claudepack"
+
+    status=0
+    output=$(bash -c 'source "$1"; path_is_or_under "$2" "$3"' _ "$SCRIPT" "$sib_lf/tmp.XXXXXX" "$sib" 2>&1) || status=$?
+    assert_eq "$status" 1 "Child of LF sibling must not match non-LF dir" || { printf '%s\n' "$output"; rm -rf "$sib" "$sib_lf"; return 1; }
+
+    status=0
+    output=$(bash -c 'source "$1"; path_is_or_under "$2" "$3"' _ "$SCRIPT" "$sib/tmp.XXXXXX" "$sib" 2>&1) || status=$?
+    assert_eq "$status" 0 "Child of target dir must match target dir" || { printf '%s\n' "$output"; rm -rf "$sib" "$sib_lf"; return 1; }
+
+    output=$(bash -c 'source "$1"; resolve_absolute_path "$2"' _ "$SCRIPT" "$sib_lf/arc.claudepack" 2>&1) || {
+        printf '%s\n' "$output"; rm -rf "$sib" "$sib_lf"; return 1
+    }
+    assert_eq "$output" "$sib_lf/arc.claudepack" "resolve_absolute_path must preserve LF in file parent dir" || { rm -rf "$sib" "$sib_lf"; return 1; }
+    rm -rf "$sib" "$sib_lf"
 }
 
 # QA v9 P3: snapshot_tree must detect content changes inside filenames ending
@@ -6164,6 +6246,9 @@ main() {
         # QA v10 regressions (issue #5)
         test_context_unpack_force_lf_tmpdir_transcript_rewrite
         test_context_unpack_mixed_fs_appledouble_sidecars
+        # QA v11 regressions (issue #5)
+        test_context_unpack_force_lf_transcript_parent_dir
+        test_path_is_or_under_preserves_lf_sibling
     )
 
     # Run specific test or all tests
