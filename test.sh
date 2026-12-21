@@ -3195,9 +3195,9 @@ list_archive() {
     (cd "$(dirname "$1")" && tar -tzf "$(basename "$1")")
 }
 
-# Write a .claudepack archive from a staging directory
-write_archive() {
-    local stage="$1" archive="$2" original="$3"
+# Write the manifest.json of a staged archive
+write_manifest() {
+    local stage="$1" original="$2"
     cat > "$stage/manifest.json" <<EOF
 {
   "version": "1.4.2",
@@ -3207,6 +3207,12 @@ write_archive() {
   "project_name": "$(basename "$original")"
 }
 EOF
+}
+
+# Write a .claudepack archive from a staging directory
+write_archive() {
+    local stage="$1" archive="$2" original="$3"
+    write_manifest "$stage" "$original"
     local members=(manifest.json project sessions history-entries.jsonl)
     [[ -d "$stage/session-context" ]] && members+=(session-context)
     [[ -d "$stage/extra-dirs" ]] && members+=(extra-dirs)
@@ -4525,6 +4531,302 @@ test_context_unpack_spaced_owner_records() {
     done
 }
 
+# The case-sensitivity check of a destination directory writes nothing: it
+# looks up an existing entry (or the directory's own name) with its ASCII
+# case toggled, from the nearest existing directory
+test_dir_is_case_insensitive_read_only() {
+    local d="$TEST_DIR/ci" expect=1 path status before
+    if fs_is_case_insensitive; then
+        expect=0
+    fi
+    mkdir -p "$d/empty" "$d/full" "$d/digits"
+    echo x > "$d/full/Data.txt"
+    echo x > "$d/digits/123"
+    before=$(snapshot_tree "$TEST_DIR")
+    for path in "$d/full" "$d/empty" "$d/empty/missing/deeper" "$d/digits"; do
+        status=0
+        clamp_helper dir_is_case_insensitive "$path" || status=$?
+        assert_eq "$status" "$expect" "Case-insensitivity of $path" || return 1
+    done
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" "The read-only check must not write" || return 1
+    status=0
+    clamp_helper dir_is_case_insensitive "$d/empty" probe || status=$?
+    assert_eq "$status" "$expect" "The probe should agree with the read-only check" || return 1
+    assert_eq "$(ls -A "$d/empty")" "" "The probe should remove its marker" || return 1
+}
+
+# QA v5 fixtures: empty the mock Claude dir, the work tree and the staging
+# area between the cases of one test
+reset_unpack_fixture() {
+    rm -rf "$TEST_DIR/work" "$TEST_DIR/stage" "$TEST_DIR/fixture.tar" "$TEST_DIR/fixture.claudepack"
+    rm -rf "${MOCK_CLAUDE_DIR:?}"/*
+    mkdir -p "$MOCK_CLAUDE_DIR/projects"
+    : > "$MOCK_CLAUDE_DIR/history.jsonl"
+}
+
+# Run tar mode $1 ($2... are its arguments) inside the staging area on
+# $TEST_DIR/fixture.tar
+stage_tar() {
+    local mode="$1"
+    shift
+    (cd "$TEST_DIR/stage" && tar "$mode" ../fixture.tar "$@")
+}
+
+# Compress $TEST_DIR/fixture.tar into $TEST_DIR/fixture.claudepack
+finish_fixture_archive() {
+    gzip -c "$TEST_DIR/fixture.tar" > "$TEST_DIR/fixture.claudepack" || return 1
+    rm "$TEST_DIR/fixture.tar"
+}
+
+# Assert that unpacking archive $1 to $2 (whose parents are missing) is
+# refused, as a dry run and for real, both with --parents, because of the
+# case collision $3, and that nothing at all changed
+assert_case_collision_refused() {
+    local archive="$1" new="$2" pair="$3" before mode output status
+    before=$(snapshot_tree "$TEST_DIR")
+    for mode in --dry-run -f; do
+        status=0
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+        if [[ "$status" -ne 1 ]]; then
+            printf '%s\n' "$output"
+            echo "  Assertion failed: [$mode] unpack of a case-colliding archive should exit 1, got $status"
+            return 1
+        fi
+        assert_output_has "$output" "collide on a case-insensitive filesystem: $pair" \
+            "[$mode] The refusal should name both colliding paths" || return 1
+        assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+            "[$mode] The refusal should say nothing changed" || return 1
+        assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+            "[$mode] A refused unpack must not change anything" || return 1
+        assert_not_exists "$TEST_DIR/work/deep" "[$mode] --parents must not create parents on refusal" || return 1
+    done
+}
+
+# QA v5 P2-1: a pack from a case-sensitive filesystem may hold transcripts
+# whose IDs differ only in case. A case-insensitive filesystem cannot hold
+# both, so the unpack is refused before any write; a case-sensitive one
+# restores both sessions and their context.
+test_context_unpack_case_distinct_transcripts() {
+    local variant old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" up
+    local archive="$TEST_DIR/fixture.claudepack" listing verbose output new_enc pair
+    up=$(printf '%s\n' "$CTX_A" | tr 'a-z' 'A-Z')
+    new_enc=$(encode_path "$new")
+    for variant in regular hardlink; do
+        reset_unpack_fixture
+        stage_minimal_archive "$TEST_DIR/stage" "$old"
+        printf '{"lower":true}\n' > "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+        echo '{}' > "$TEST_DIR/stage/project/marker"
+        mkdir -p "$TEST_DIR/stage/session-context/debug" "$TEST_DIR/stage/session-context/todos"
+        echo lower > "$TEST_DIR/stage/session-context/debug/$CTX_A.txt"
+        write_manifest "$TEST_DIR/stage" "$old"
+        if [[ "$variant" == regular ]]; then
+            echo upper > "$TEST_DIR/stage/session-context/todos/$up.json"
+            stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+            # Built in two steps so a case-insensitive filesystem can stage it
+            rm "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+            printf '{"upper":true}\n' > "$TEST_DIR/stage/sessions/$up.jsonl"
+            stage_tar -rf "sessions/$up.jsonl" || return 1
+            pair="sessions/$CTX_A.jsonl and sessions/$up.jsonl"
+        else
+            stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+            rm "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+            if ! ln "$TEST_DIR/stage/project/marker" "$TEST_DIR/stage/sessions/$CTX_A.JSONL" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            stage_tar -rf project/marker "sessions/$CTX_A.JSONL" || return 1
+            pair="sessions/$CTX_A.jsonl and sessions/$CTX_A.JSONL"
+        fi
+        finish_fixture_archive || return 1
+        listing=$(list_archive "$archive")
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        assert_eq "$(grep -cxF -- "sessions/$CTX_A.jsonl" <<< "$listing")" 1 \
+            "[$variant] Fixture: the archive should hold the lowercase transcript" || return 1
+        if [[ "$variant" == regular ]]; then
+            assert_eq "$(grep -cxF -- "sessions/$up.jsonl" <<< "$listing")" 1 \
+                "[$variant] Fixture: the archive should hold the uppercase transcript" || return 1
+        elif ! grep -q "^h.* sessions/$CTX_A\.JSONL link to project/marker\$" <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+
+        if fs_is_case_insensitive; then
+            assert_case_collision_refused "$archive" "$new" "$pair" || return 1
+            continue
+        fi
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        if [[ "$variant" == regular ]]; then
+            assert_output_has "$output" "2 item(s) to restore" "[$variant] Preview should count both sessions' context" || return 1
+        else
+            assert_output_has "$output" "1 item(s) to restore" "[$variant] Preview should count the regular transcript's log" || return 1
+        fi
+        assert_output_lacks "$output" "unexpected archive entry" "[$variant] Preview must not call context unexpected" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" lower \
+            "[$variant] The lowercase session's log should hold its archived bytes" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' \
+            "[$variant] The lowercase transcript should be restored" || return 1
+        if [[ "$variant" == regular ]]; then
+            assert_output_has "$output" "Restored 2 session-linked context item(s)" "[$variant] Unpack should restore both" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/todos/$up.json" 2>/dev/null)" upper \
+                "[$variant] The uppercase session's todo should hold its archived bytes" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$up.jsonl" 2>/dev/null)" '{"upper":true}' \
+                "[$variant] The uppercase transcript should be restored" || return 1
+        else
+            assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$variant] Unpack should restore the log" || return 1
+        fi
+    done
+}
+
+# QA v5 P2-2: a hard link "Sessions/<id>.jsonl" differs from the regular
+# "sessions/<id>.jsonl" only in the case of its directory. On a
+# case-insensitive filesystem the two are one file, so the unpack is
+# refused before any write, in either record order; a case-sensitive one
+# keeps the regular transcript and restores its context.
+test_context_unpack_case_changed_sessions_hardlink() {
+    local order old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" verbose output pair
+    for order in regular-first link-first; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        echo '{}' > "$st/project/marker"
+        mkdir -p "$st/session-context/debug"
+        echo archived > "$st/session-context/debug/$CTX_A.txt"
+        write_manifest "$st" "$old"
+        if [[ "$order" == regular-first ]]; then
+            printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+            stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+            rm -rf "$st/sessions"
+            mkdir "$st/Sessions"
+            if ! ln "$st/project/marker" "$st/Sessions/$CTX_A.jsonl" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            stage_tar -rf project/marker "Sessions/$CTX_A.jsonl" || return 1
+            pair="sessions and Sessions"
+        else
+            rm -rf "$st/sessions"
+            mkdir "$st/Sessions"
+            if ! ln "$st/project/marker" "$st/Sessions/$CTX_A.jsonl" 2>/dev/null; then
+                log_skip "Hard links are unavailable, skipping"
+                return 0
+            fi
+            stage_tar -cf manifest.json project Sessions || return 1
+            rm -rf "$st/Sessions"
+            mkdir "$st/sessions"
+            printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+            stage_tar -rf sessions history-entries.jsonl session-context || return 1
+            pair="Sessions and sessions"
+        fi
+        finish_fixture_archive || return 1
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        if ! grep -q "^h.* Sessions/$CTX_A\.jsonl link to project/marker\$" <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+        assert_eq "$(grep -c "^-.* sessions/$CTX_A\.jsonl\$" <<< "$verbose")" 1 \
+            "[$order] Fixture: the archive should hold the regular transcript" || return 1
+
+        if fs_is_case_insensitive; then
+            assert_case_collision_refused "$archive" "$new" "$pair" || return 1
+            continue
+        fi
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$order] Preview should count the log" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$order] Unpack should restore the log" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" archived \
+            "[$order] The restored log should hold the archived bytes" || return 1
+    done
+}
+
+# QA v5 P2-3: a hard link record inside session-context/ or extra-dirs/ is
+# refused by the preview and the restore alike, wherever it sits
+test_context_unpack_hardlinked_context_entry() {
+    local variant old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" rel key gone verbose preview output w new_enc
+    new_enc=$(encode_path "$new")
+    for variant in debug file-history extra-dirs; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        echo '{}' > "$st/project/marker"
+        case "$variant" in
+            debug)
+                rel="session-context/debug/$CTX_A.txt"
+                key="$rel"
+                gone="$MOCK_CLAUDE_DIR/debug/$CTX_A.txt"
+                ;;
+            file-history)
+                mkdir -p "$st/session-context/file-history/$CTX_A"
+                echo ok > "$st/session-context/file-history/$CTX_A/ok@v1"
+                rel="session-context/file-history/$CTX_A/sub"
+                key="session-context/file-history/$CTX_A"
+                gone="$MOCK_CLAUDE_DIR/file-history/$CTX_A"
+                ;;
+            extra-dirs)
+                rel="extra-dirs/debug/$(encode_path "$old")"
+                key="$rel"
+                gone="$MOCK_CLAUDE_DIR/debug/$new_enc"
+                ;;
+        esac
+        mkdir -p "$(dirname "$st/$rel")"
+        if ! ln "$st/project/marker" "$st/$rel" 2>/dev/null; then
+            log_skip "Hard links are unavailable, skipping"
+            return 0
+        fi
+        write_archive "$st" "$archive" "$old"
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        if ! grep -q "^h.* $rel link to project/marker\$" <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+
+        w="Not restoring archive entry that is or contains a link or special file: $key"
+        preview=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$preview"; return 1; }
+        assert_output_has "$preview" "$w" "[$variant] Preview should refuse the hard link" || return 1
+        assert_output_lacks "$preview" "to restore" "[$variant] Preview must not count a hard-linked entry" || return 1
+        assert_output_lacks "$preview" "Legacy Per-Project Directories" "[$variant] Preview must not list a hard-linked legacy entry" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(grep -cF -- "$w" <<< "$output")" "2" \
+            "[$variant] Unpack should refuse the hard link in its preview and its restore" || return 1
+        assert_output_has "$output" "Restored 0 session-linked context item(s) and 0 legacy context entr(ies)" \
+            "[$variant] Unpack should restore what the preview announced" || return 1
+        assert_not_exists "$gone" "[$variant] A hard-linked entry must not be restored" || return 1
+    done
+}
+
+# QA v5 P2-3: GNU tar does not match "./session-context/..." members with
+# the selector "session-context". Preview and restore read the same fully
+# extracted archive, so both count and restore such an entry.
+test_context_unpack_dot_prefixed_context() {
+    local layout old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" output
+    for layout in member subtree; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        mkdir -p "$st/session-context/debug"
+        echo archived > "$st/session-context/debug/$CTX_A.txt"
+        write_manifest "$st" "$old"
+        if [[ "$layout" == member ]]; then
+            stage_tar -cf manifest.json project sessions history-entries.jsonl || return 1
+            stage_tar -rf "./session-context/debug/$CTX_A.txt" || return 1
+        else
+            stage_tar -cf manifest.json project sessions history-entries.jsonl ./session-context || return 1
+        fi
+        finish_fixture_archive || return 1
+        assert_eq "$(list_archive "$archive" | grep -cxF -- "./session-context/debug/$CTX_A.txt")" 1 \
+            "[$layout] Fixture: the log member should start with ./" || return 1
+
+        output=$("$SCRIPT" --unpack "$archive" "$new" --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$layout] Preview should count the log" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[$layout] Unpack's preview should count the log" || return 1
+        assert_output_has "$output" "Restored 1 session-linked context item(s)" "[$layout] Unpack should restore the log" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" archived \
+            "[$layout] The restored log should hold the archived bytes" || return 1
+    done
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -4733,6 +5035,12 @@ main() {
         test_context_pack_unpack_transcript_name_sibling_dir
         test_context_unpack_transcript_name_siblings
         test_context_unpack_spaced_owner_records
+        # QA v5 regressions (issue #5)
+        test_context_unpack_case_distinct_transcripts
+        test_context_unpack_case_changed_sessions_hardlink
+        test_context_unpack_hardlinked_context_entry
+        test_context_unpack_dot_prefixed_context
+        test_dir_is_case_insensitive_read_only
     )
 
     # Run specific test or all tests
