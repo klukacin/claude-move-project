@@ -168,11 +168,16 @@ commits each fix before the next, so rollback covers only the fix in progress.
     directories in `rewrite_paths_in_session_jsonls` and for ancestor walks
     in `path_is_or_under`, `resolve_absolute_path` (all branches including
     missing parents, with sentinel-preserved captures in `get_absolute_path`,
-    `resolve_physical_path`, `archive_inside_target` and `validate_pack`),
+    `resolve_physical_path` (using `readlink -n` with a sentinel so macOS BSD
+    `readlink` cannot strip a target's trailing LF), `archive_inside_target`
+    and `validate_pack`),
     `remap_project_path`, `mkdir_tracked_parent` and `dir_is_case_insensitive`
     (which preserves trailing LF bytes around `tr` case toggling with a `:`
-    sentinel). Literal newlines in project paths are refused up front by
-    `reject_newline_path`), reads `tar -tz` once
+    sentinel). Literal newlines in explicit project paths are refused up front
+    by `reject_newline_path`, empty required operands are rejected in
+    `parse_args`/`validate_unpack`, `validate_unpack` verifies physical `-ef`
+    identity of `ARCHIVE_PATH` and `TEMP_DIR` before `--force` deletion, and
+    `execute_fix_auto` uses `find -print0` to skip LF-bearing candidates), reads `tar -tz` once
     and checks `manifest.json`, runs `check_archive_case_collisions`
     reusing that listing (via `unpack_fs_is_case_insensitive` /
     `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
