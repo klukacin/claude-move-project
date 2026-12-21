@@ -296,6 +296,27 @@ path_dirname() {
     printf '%s\n' "$parent"
 }
 
+# Set REPLY to the parent directory of $1 without stripping trailing newlines.
+# Preserves "/" and Windows drive roots like "C:/".
+parent_dir_exact() {
+    local p="$1"
+    while [[ "$p" == */ && "$p" != "/" && "$p" != [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; do
+        p="${p%/}"
+    done
+    if [[ "$p" == "/" || "$p" == [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; then
+        REPLY="$p"
+    elif [[ "$p" == */* ]]; then
+        REPLY="${p%/*}"
+        if [[ -z "$REPLY" ]]; then
+            REPLY="/"
+        elif [[ "$REPLY" == [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]: ]]; then
+            REPLY="$REPLY/"
+        fi
+    else
+        REPLY="."
+    fi
+}
+
 get_absolute_path() {
     local resolved
     resolved=$(resolve_absolute_path "$1")
@@ -506,6 +527,22 @@ transcript_targets_exist() {
     }
 }
 
+# Create (or reuse an already pre-created) temporary directory for transcript
+# backups. Derives the parent from canonical TEMP_DIR without command
+# substitution so trailing newlines in the physical parent directory survive.
+create_transcript_backup_dir() {
+    if [[ -n "$TRANSCRIPT_BACKUP_DIR" && -d "$TRANSCRIPT_BACKUP_DIR" ]]; then
+        return 0
+    fi
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        parent_dir_exact "$TEMP_DIR"
+        TRANSCRIPT_BACKUP_DIR=$(TMPDIR="$REPLY" mktemp -d) || return 1
+    else
+        TRANSCRIPT_BACKUP_DIR=$(mktemp -d) || return 1
+    fi
+    [[ -n "$TRANSCRIPT_BACKUP_DIR" && -d "$TRANSCRIPT_BACKUP_DIR" ]]
+}
+
 # The plan has already been applied, so walk its destination folders.
 # A root whose encoding stayed the same can still contain stale paths.
 rewrite_paths_in_session_jsonls() {
@@ -521,11 +558,7 @@ rewrite_paths_in_session_jsonls() {
         folders+=("$PROJECTS_DIR/$NEW_ENCODED")
     fi
 
-    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
-        TRANSCRIPT_BACKUP_DIR=$(TMPDIR="$(path_dirname "$TEMP_DIR")" mktemp -d)
-    else
-        TRANSCRIPT_BACKUP_DIR=$(mktemp -d)
-    fi
+    create_transcript_backup_dir || return 1
     marker="__clamp_${TRANSCRIPT_BACKUP_DIR##*/}_"
     find "${folders[@]}" -type f -name '*.jsonl' -print0 > "$TRANSCRIPT_BACKUP_DIR/files"
 
@@ -2525,7 +2558,8 @@ resolve_physical_path() {
         if [[ "$link" == /* ]]; then
             p="$link"
         else
-            dir=$(path_dirname "$p")
+            parent_dir_exact "$p"
+            dir="$REPLY"
             p="${dir%/}/$link"
         fi
         depth=$((depth + 1))
@@ -2534,10 +2568,15 @@ resolve_physical_path() {
         (cd -P "$p" 2>/dev/null && pwd -P) || get_absolute_path "$p"
         return 0
     fi
-    dir=$(path_dirname "$p")
+    parent_dir_exact "$p"
+    dir="$REPLY"
     base=$(basename -- "$p")
     if [[ -d "$dir" ]]; then
-        dir=$(cd -P "$dir" 2>/dev/null && pwd -P) || dir=$(get_absolute_path "$dir")
+        if dir=$(cd -P "$dir" 2>/dev/null && pwd -P && printf x); then
+            dir="${dir%$'\nx'}"
+        else
+            dir=$(get_absolute_path "$dir")
+        fi
         printf '%s/%s\n' "${dir%/}" "$base"
         return 0
     fi
@@ -2729,6 +2768,17 @@ _listing_has_non_ascii_non_project() {
             if (p ~ /[^ -~]/ || (check_bs && p ~ /\\/)) f = 1
         }
         END { exit !f }' <<< "$listing"
+}
+
+# Succeed if the extracted archive in $1 contains any path outside project/
+# with a non-ASCII byte (0x80-0xFF), using NUL-delimited traversal so
+# newlines in filenames and materialized AppleDouble sidecars are inspected.
+_extracted_has_non_ascii_non_project() {
+    local dir="$1" bytes
+    bytes=$(cd "$dir" && \
+        find . -mindepth 1 \( -path ./project -o -path './project/*' \) -prune -o -print0 | \
+        LC_ALL=C tr -d '\000-\177' | wc -c | tr -d ' ') || return 0
+    [[ "${bytes:-0}" -gt 0 ]]
 }
 
 # Succeed if either the temporary extraction filesystem or a destination
@@ -2974,7 +3024,8 @@ prepare_unpack_snapshot() {
     if ! dir_is_case_insensitive "$TEMP_DIR" probe && \
         { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
         if { [[ "$raw_ok" == true ]] && _listing_has_non_ascii_non_project "$raw_names" 0; } || \
-            { [[ "$raw_ok" == false ]] && _listing_has_non_ascii_non_project "$clean_names" 1; }; then
+            { [[ "$raw_ok" == false ]] && _listing_has_non_ascii_non_project "$clean_names" 1; } || \
+            _extracted_has_non_ascii_non_project "$TEMP_DIR"; then
             log_error "Archive contains non-ASCII paths outside project/ that cannot be safely verified across a case-sensitive temp directory and a case-insensitive destination"
             log_error "Set TMPDIR on the destination filesystem or rename non-ASCII session/context entries first."
             log_error "Refusing to unpack: nothing was changed"
@@ -3072,8 +3123,11 @@ validate_unpack() {
         exit 1
     fi
 
-    # Refuse an archive or extraction TEMP_DIR living (lexically or physically
-    # through symlinks) inside a directory --force would actually delete.
+    # Refuse an archive living (lexically or physically through symlinks) inside
+    # a directory --force would actually delete. TEMP_DIR was canonicalized in
+    # prepare_unpack_snapshot, so physically nested dirs and inward-pointing
+    # symlinks are refused while outward-pointing TMPDIR symlinks whose physical
+    # extraction directory survives outside the deleted targets are accepted.
     local archive_abs archive_phys temp_abs temp_phys
     if [[ "$FORCE" == true ]]; then
         archive_abs=$(get_absolute_path "$ARCHIVE_PATH")
@@ -3850,6 +3904,15 @@ execute_unpack() {
     fi
     log_verbose "Original path from manifest: $original_path"
     log_verbose "Original encoded path: $OLD_ENCODED"
+
+    # Pre-create the transcript backup directory before backup or --force
+    # deletions when sessions will be rewritten.
+    if unpack_will_replace_sessions && [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
+        if ! create_transcript_backup_dir; then
+            log_error "Failed to create temporary directory for transcript rewriting"
+            exit 1
+        fi
+    fi
 
     # Step 3: Backup history.jsonl
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
