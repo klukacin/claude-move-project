@@ -355,11 +355,15 @@ resolve_absolute_path() {
     if [[ -d "$path" ]]; then
         (cd "$path" && filesystem_pwd)
     elif [[ -f "$path" ]]; then
-        local dir
-        dir=$(path_dirname "$path")
-        local resolved_dir
-        resolved_dir=$(cd "$dir" && filesystem_pwd)
-        printf '%s/%s\n' "${resolved_dir%/}" "$(basename "$path")"
+        local dir resolved_dir
+        parent_dir_exact "$path"
+        dir="$REPLY"
+        if resolved_dir=$(cd "$dir" && filesystem_pwd && printf x); then
+            resolved_dir="${resolved_dir%$'\nx'}"
+        else
+            return 1
+        fi
+        printf '%s/%s\n' "${resolved_dir%/}" "$(basename -- "$path")"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
         local parent base resolved_parent candidate
@@ -590,8 +594,9 @@ rewrite_paths_in_session_jsonls() {
 
         relative="${file#"$PROJECTS_DIR"/}"
         backup="$TRANSCRIPT_BACKUP_DIR/originals/$relative"
-        mkdir -p "$(dirname "$backup")"
-        cp -p "$file" "$backup"
+        parent_dir_exact "$backup"
+        mkdir -p -- "$REPLY"
+        cp -p -- "$file" "$backup"
         TRANSCRIPT_BACKUPS+=("$relative")
         log_verbose "Updating session transcript: $file"
         sed_in_place "$file" -f "$TRANSCRIPT_BACKUP_DIR/match.sed" -f "$TRANSCRIPT_BACKUP_DIR/replace.sed"
@@ -603,7 +608,7 @@ restore_transcript_backups() {
     for ((i = ${#TRANSCRIPT_BACKUPS[@]} - 1; i >= 0; i--)); do
         relative="${TRANSCRIPT_BACKUPS[$i]}"
         target="$PROJECTS_DIR/$relative"
-        if ! cp -p "$TRANSCRIPT_BACKUP_DIR/originals/$relative" "$target"; then
+        if ! cp -p -- "$TRANSCRIPT_BACKUP_DIR/originals/$relative" "$target"; then
             log_error "Rollback: could not restore session transcript $target"
             ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
         fi
@@ -707,16 +712,16 @@ path_is_or_under() {
         return 0
     fi
     if [[ -e "$root" ]]; then
-        local cur="$p" parent
+        local cur="$p"
         while true; do
             if [[ -e "$cur" && "$cur" -ef "$root" ]]; then
                 return 0
             fi
-            parent=$(path_dirname "$cur")
-            if [[ "$parent" == "$cur" ]]; then
+            parent_dir_exact "$cur"
+            if [[ "$REPLY" == "$cur" ]]; then
                 break
             fi
-            cur="$parent"
+            cur="$REPLY"
         done
     fi
     return 1
@@ -1454,7 +1459,8 @@ remap_project_path() {
     [[ -e "$old" ]] || return 1
     cur="$p"
     while ! [[ -e "$cur" && "$cur" -ef "$old" ]]; do
-        parent=$(path_dirname "$cur")
+        parent_dir_exact "$cur"
+        parent="$REPLY"
         [[ "$parent" != "$cur" ]] || return 1
         rel="${cur##*/}${rel:+/$rel}"
         cur="$parent"
@@ -1713,7 +1719,9 @@ mkdir_tracked_parent() {
     cur="$dir"
     while [[ ! -e "$cur" && ! -L "$cur" ]]; do
         missing=("$cur" ${missing[@]+"${missing[@]}"})
-        cur=$(path_dirname "$cur")
+        parent_dir_exact "$cur"
+        [[ "$REPLY" == "$cur" ]] && break
+        cur="$REPLY"
     done
     mkdir -p "$dir"
     for ((i = 0; i < ${#missing[@]}; i++)); do
@@ -2725,7 +2733,8 @@ dir_is_case_insensitive() {
     fi
     cur="$dir"
     while [[ ! -d "$cur" ]]; do
-        parent=$(path_dirname "$cur")
+        parent_dir_exact "$cur"
+        parent="$REPLY"
         [[ -n "$parent" && "$parent" != "$cur" ]] || return 1
         cur="$parent"
     done
@@ -2743,7 +2752,8 @@ dir_is_case_insensitive() {
         return 1
     done
     name="${cur##*/}"
-    parent=$(path_dirname "$cur")
+    parent_dir_exact "$cur"
+    parent="$REPLY"
     if [[ -n "$name" && "$name" == *[A-Za-z]* && ! -L "$cur" && "$parent" != "$cur" ]]; then
         toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
         if [[ -e "${parent%/}/$toggled" && ! -L "${parent%/}/$toggled" && "$cur" -ef "${parent%/}/$toggled" ]]; then
