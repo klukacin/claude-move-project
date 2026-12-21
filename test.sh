@@ -5997,23 +5997,26 @@ test_path_is_or_under_preserves_lf_sibling() {
 # an archive from an LF sibling into the plain sibling still succeeds.
 test_unpack_rejects_lf_destination_and_preserves_siblings() {
     local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/new"
-    local selected old_enc plain_enc selected_enc child_enc archive output status
+    local selected old_enc plain_enc selected_enc child_enc archive neutral_arc output status
     selected="${plain}"$'\n'
     old_enc=$(encode_path "$old")
     plain_enc=$(encode_path "$plain")
     selected_enc=$(encode_path "$selected")
     child_enc=$(encode_path "$plain/child")
     archive="$selected/a.claudepack"
+    neutral_arc="$TEST_DIR/neutral.claudepack"
 
     reset_unpack_fixture
-    rm -rf "$plain" "$selected"
+    rm -rf "$plain" "$selected" "$neutral_arc"
     mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
     echo orig-marker > "$old/README.md"
     printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
     printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
 
+    output=$("$SCRIPT" --pack "$old" "$neutral_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
     mkdir -p "$selected"
-    output=$("$SCRIPT" --pack "$old" "$archive" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    cp "$neutral_arc" "$archive" || return 1
+    rm -f "$neutral_arc"
     rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
 
     mkdir -p "$plain" "$MOCK_CLAUDE_DIR/projects/$plain_enc" "$MOCK_CLAUDE_DIR/projects/$selected_enc"
@@ -6123,6 +6126,196 @@ test_dir_is_case_insensitive_preserves_lf_names() {
         assert_eq "$got" 1 "Hard-linked LF pair on case-sensitive FS must be skipped as ambiguous" || { rm -rf "$base"; return 1; }
     fi
     rm -rf "$base"
+}
+
+# QA v13 P1-1: --unpack --force must refuse when the archive sits inside the
+# destination behind an LF-ending symlink hop or an LF-ending archive basename
+# beside a plain decoy symlink pointing outside the destination.
+test_unpack_force_lf_symlink_chain_archive_guard() {
+    local old="$TEST_DIR/work/orig" dest="$TEST_DIR/work/dest"
+    local old_enc dest_enc base_arc target_arc mid link outside_arc chain mode output status
+    old_enc=$(encode_path "$old")
+    dest_enc=$(encode_path "$dest")
+    base_arc="$TEST_DIR/base.claudepack"
+    outside_arc="$TEST_DIR/outside.claudepack"
+
+    reset_unpack_fixture
+    rm -f "$base_arc" "$outside_arc"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    output=$("$SCRIPT" --pack "$old" "$base_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    for chain in lf-mid lf-basename plain-mid; do
+        rm -rf "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc" "$TEST_DIR/mid" "$TEST_DIR/mid"$'\n' \
+            "$TEST_DIR/link" "$TEST_DIR/link-lf" "$TEST_DIR/link-plain" "$outside_arc"
+        mkdir -p "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc"
+        echo keep-dest > "$dest/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt"
+        cp "$base_arc" "$outside_arc" || return 1
+
+        case "$chain" in
+            lf-mid)
+                target_arc="$dest/a.claudepack"
+                cp "$base_arc" "$target_arc" || return 1
+                mid="$TEST_DIR/mid"$'\n'
+                link="$TEST_DIR/link"
+                make_test_symlink "$target_arc" "$mid" || return $?
+                make_test_symlink "$mid" "$link" || return $?
+                ;;
+            lf-basename)
+                target_arc="$dest/a.claudepack"$'\n'
+                cp "$base_arc" "$target_arc" || return 1
+                make_test_symlink "$outside_arc" "$dest/a.claudepack" || return $?
+                link="$TEST_DIR/link-lf"
+                make_test_symlink "$target_arc" "$link" || return $?
+                ;;
+            plain-mid)
+                target_arc="$dest/a.claudepack"
+                cp "$base_arc" "$target_arc" || return 1
+                mid="$TEST_DIR/mid"
+                link="$TEST_DIR/link-plain"
+                make_test_symlink "$target_arc" "$mid" || return $?
+                make_test_symlink "$mid" "$link" || return $?
+                ;;
+        esac
+
+        for mode in --dry-run ""; do
+            status=0
+            if [[ -n "$mode" ]]; then
+                output=$("$SCRIPT" --unpack "$link" "$dest" "$mode" -f 2>&1) || status=$?
+            else
+                output=$("$SCRIPT" --unpack "$link" "$dest" -f 2>&1) || status=$?
+            fi
+            assert_eq "$status" 1 "[$chain $mode] Must refuse archive inside --force destination" || { printf '%s\n' "$output"; return 1; }
+            assert_output_has "$output" "would remove" "[$chain $mode] Refusal should explain deletion guard" || return 1
+            assert_exists "$target_arc" "[$chain $mode] Target archive must stay intact" || return 1
+            if [[ ! "$link" -ef "$target_arc" ]]; then
+                echo "  Assertion failed: [$chain $mode] Symlink no longer matches target archive"
+                return 1
+            fi
+            cmp -s "$base_arc" "$target_arc" || { echo "  Assertion failed: [$chain $mode] Archive bytes changed"; return 1; }
+            assert_eq "$(cat "$dest/keep.txt" 2>/dev/null)" keep-dest "[$chain $mode] Destination sentinel must stay intact" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt" 2>/dev/null)" keep-sess "[$chain $mode] Session sentinel must stay intact" || return 1
+        done
+    done
+    rm -f "$base_arc" "$outside_arc" "$TEST_DIR/mid" "$TEST_DIR/mid"$'\n' \
+        "$TEST_DIR/link" "$TEST_DIR/link-lf" "$TEST_DIR/link-plain"
+}
+
+# QA v13 P1-2: explicitly empty destination "" must be refused before any write
+# in both LF-ending and plain CWDs, while explicit "." and omitted --pack output
+# continue to work.
+test_unpack_force_rejects_empty_destination() {
+    local old="$TEST_DIR/work/orig" plain="$TEST_DIR/work/new"
+    local selected old_enc plain_enc selected_enc ext_arc sel_arc mode output status
+    selected="${plain}"$'\n'
+    old_enc=$(encode_path "$old")
+    plain_enc=$(encode_path "$plain")
+    selected_enc=$(encode_path "$selected")
+    ext_arc="$TEST_DIR/ext.claudepack"
+    sel_arc="$selected/a.claudepack"
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$selected" "$ext_arc"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    output=$("$SCRIPT" --pack "$old" "$ext_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    mkdir -p "$plain" "$selected" "$MOCK_CLAUDE_DIR/projects/$plain_enc" "$MOCK_CLAUDE_DIR/projects/$selected_enc"
+    cp "$ext_arc" "$sel_arc" || return 1
+    echo keep-plain > "$plain/keep.txt"
+    echo keep-selected > "$selected/keep.txt"
+    echo keep-plain-sess > "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt"
+    echo keep-selected-sess > "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt"
+
+    # Empty destination from LF-ending CWD
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$(cd "$selected" && "$SCRIPT" --unpack "$sel_arc" "" "$mode" -f 2>&1) || status=$?
+        else
+            output=$(cd "$selected" && "$SCRIPT" --unpack "$sel_arc" "" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "[lf-cwd $mode] Empty destination must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "[lf-cwd $mode] Plain sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$selected/keep.txt" 2>/dev/null)" keep-selected "[lf-cwd $mode] Selected sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt" 2>/dev/null)" keep-plain-sess "[lf-cwd $mode] Plain session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$selected_enc/keep.txt" 2>/dev/null)" keep-selected-sess "[lf-cwd $mode] Selected session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        cmp -s "$ext_arc" "$sel_arc" || { echo "  Assertion failed: [lf-cwd $mode] Archive bytes changed"; rm -rf "$selected"; return 1; }
+    done
+
+    # Empty destination from plain CWD
+    for mode in --dry-run ""; do
+        status=0
+        if [[ -n "$mode" ]]; then
+            output=$(cd "$plain" && "$SCRIPT" --unpack "$ext_arc" "" "$mode" -f 2>&1) || status=$?
+        else
+            output=$(cd "$plain" && "$SCRIPT" --unpack "$ext_arc" "" -f 2>&1) || status=$?
+        fi
+        assert_eq "$status" 1 "[plain-cwd $mode] Empty destination must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-plain "[plain-cwd $mode] Plain sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/keep.txt" 2>/dev/null)" keep-plain-sess "[plain-cwd $mode] Plain session sentinel must stay intact" || { rm -rf "$selected"; return 1; }
+    done
+
+    # Explicit "." control still restores to plain CWD
+    output=$(cd "$plain" && "$SCRIPT" --unpack "$ext_arc" . -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$plain/README.md" 2>/dev/null)" orig-marker "Explicit dot destination must unpack into CWD" || { rm -rf "$selected"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$plain_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$plain")\"}" "Explicit dot destination must rewrite cwd" || { rm -rf "$selected"; return 1; }
+
+    # Explicit empty --pack output rejected; omitted output still creates default archive
+    status=0
+    output=$("$SCRIPT" --pack "$plain" "" 2>&1) || status=$?
+    assert_eq "$status" 1 "Explicit empty --pack output must be refused" || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    rm -f "$TEST_DIR/new.claudepack"
+    output=$(cd "$TEST_DIR" && "$SCRIPT" --pack "$plain" -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$selected"; return 1; }
+    assert_exists "$TEST_DIR/new.claudepack" "Omitted --pack output must create default archive" || { rm -rf "$selected"; return 1; }
+    rm -rf "$selected" "$ext_arc" "$TEST_DIR/new.claudepack"
+}
+
+# QA v13 P2: automatic --fix discovery must use NUL-delimited find and skip
+# LF-bearing candidates instead of truncating them onto an unrelated sibling.
+test_fix_auto_skips_lf_candidate_preserves_plain_sibling() {
+    local old="$TEST_DIR/old/project" old_enc plain="$TEST_DIR/new" plain_enc lf_dir="$TEST_DIR/"$'new\n' found="$TEST_DIR/found/project" found_enc output
+    old_enc=$(encode_path "$old")
+    plain_enc=$(encode_path "$plain")
+    found_enc=$(encode_path "$found")
+
+    reset_unpack_fixture
+    rm -rf "$plain" "$lf_dir" "$TEST_DIR/found"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc" "$plain" "$lf_dir/project"
+    echo keep-new > "$plain/keep.txt"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix --dry-run -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Dry-run auto-fix must warn about skipped LF candidate" || { rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Dry-run auto-fix must not pick truncated plain sibling" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-new "Dry-run must keep plain sibling intact" || { rm -rf "$lf_dir"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$plain_enc" "Dry-run must not create plain sibling session folder" || { rm -rf "$lf_dir"; return 1; }
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Auto-fix must warn about skipped LF candidate" || { rm -rf "$lf_dir"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Auto-fix must not pick truncated plain sibling" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-new "Auto-fix must keep plain sibling intact" || { rm -rf "$lf_dir"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$plain_enc" "Auto-fix must not move sessions to plain sibling" || { rm -rf "$lf_dir"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$old\"" || { rm -rf "$lf_dir"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$old")\"}" "Broken transcript must stay intact" || { rm -rf "$lf_dir"; return 1; }
+
+    # Control: valid ordinary directory is still found and repaired while LF candidate is skipped
+    mkdir -p "$found"
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Control auto-fix should still warn about skipped LF candidate" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$found\"" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$found_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$found")\"}" "Control auto-fix must rewrite transcript to real match" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$plain/keep.txt" 2>/dev/null)" keep-new "Control auto-fix must keep plain sibling intact" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$plain_enc" "Control auto-fix must leave plain sibling session folder absent" || { rm -rf "$lf_dir" "$TEST_DIR/found"; return 1; }
+    rm -rf "$lf_dir" "$TEST_DIR/found"
 }
 
 # QA v9 P3: snapshot_tree must detect content changes inside filenames ending
@@ -6387,6 +6580,10 @@ main() {
         test_unpack_rejects_lf_destination_and_preserves_siblings
         test_pack_force_absent_lf_parent_preserves_plain_decoy
         test_dir_is_case_insensitive_preserves_lf_names
+        # QA v13 regressions (issue #5)
+        test_unpack_force_lf_symlink_chain_archive_guard
+        test_unpack_force_rejects_empty_destination
+        test_fix_auto_skips_lf_candidate_preserves_plain_sibling
     )
 
     # Run specific test or all tests
