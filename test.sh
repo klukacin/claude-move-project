@@ -5141,6 +5141,204 @@ test_dir_is_case_insensitive_ignores_hardlinks() {
         "Both transcripts should restore despite hard-linked projects/a and projects/A" || return 1
 }
 
+# QA v7 P2-1: --force must refuse an archive located inside a destination or
+# replaced session folder even when reached through a file or directory symlink.
+test_context_unpack_force_symlink_archive_guard() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local new_enc variant real_arc link_input before status output
+    new_enc=$(encode_path "$new")
+    for variant in file-symlink dir-symlink session-dir-symlink; do
+        rm -rf "$TEST_DIR/input.claudepack" "$TEST_DIR/input-dir"
+        reset_unpack_fixture
+        mkdir -p "$new/sub" "$MOCK_CLAUDE_DIR/projects/$new_enc/sub"
+        echo keep-dest > "$new/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        mkdir -p "$st/session-context/debug"
+        echo low > "$st/session-context/debug/$CTX_A.txt"
+        case "$variant" in
+            file-symlink)
+                real_arc="$new/sub/archive.claudepack"
+                write_archive "$st" "$real_arc" "$old"
+                link_input="$TEST_DIR/input.claudepack"
+                make_test_symlink "$real_arc" "$link_input" || return $?
+                ;;
+            dir-symlink)
+                real_arc="$new/sub/archive.claudepack"
+                write_archive "$st" "$real_arc" "$old"
+                make_test_symlink "$new/sub" "$TEST_DIR/input-dir" || return $?
+                link_input="$TEST_DIR/input-dir/archive.claudepack"
+                ;;
+            session-dir-symlink)
+                real_arc="$MOCK_CLAUDE_DIR/projects/$new_enc/sub/archive.claudepack"
+                write_archive "$st" "$real_arc" "$old"
+                make_test_symlink "$MOCK_CLAUDE_DIR/projects/$new_enc/sub" "$TEST_DIR/input-dir" || return $?
+                link_input="$TEST_DIR/input-dir/archive.claudepack"
+                ;;
+        esac
+        before=$(snapshot_tree "$TEST_DIR")
+        status=0
+        output=$("$SCRIPT" --unpack "$link_input" "$new" -f 2>&1) || status=$?
+        if [[ "$status" -ne 1 ]]; then
+            printf '%s\n' "$output"
+            echo "  Assertion failed: [$variant] expected exit 1, got $status"
+            return 1
+        fi
+        assert_output_has "$output" "--force" "[$variant] Refusal should mention --force" || return 1
+        assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+            "[$variant] Refused unpack must keep archive, symlink and sentinels intact" || return 1
+    done
+}
+
+# QA v7 P2-2: PAX NFC/NFD collisions inside nested sessions/ paths and
+# context directory prefixes (both with and without explicit dir records)
+# must be refused before writes on APFS, while Linux restores all entries.
+test_context_unpack_pax_nested_sessions_and_dir_prefix_collisions() {
+    local nfc nfd old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" variant output before status mode new_enc
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+    new_enc=$(encode_path "$new")
+
+    for variant in nested-sessions explicit-dirs leaf-only-prefixes; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        write_manifest "$st" "$old"
+        case "$variant" in
+            nested-sessions)
+                mkdir -p "$st/sessions/$CTX_A/subagents"
+                printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-$nfc.jsonl"
+                (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl) || return 1
+                rm -f "$st/sessions/$CTX_A/subagents/agent-$nfc.jsonl"
+                printf '{"two":2}\n' > "$st/sessions/$CTX_A/subagents/agent-$nfd.jsonl"
+                (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-$nfd.jsonl") || return 1
+                ;;
+            explicit-dirs)
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfc"
+                echo one > "$st/session-context/file-history/$CTX_A/$nfc/a"
+                (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl session-context) || return 1
+                rm -rf "$st/session-context/file-history/$CTX_A/$nfc"
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfd"
+                echo two > "$st/session-context/file-history/$CTX_A/$nfd/b"
+                (cd "$st" && tar --format=pax -rf ../fixture.tar "session-context/file-history/$CTX_A/$nfd") || return 1
+                ;;
+            leaf-only-prefixes)
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfc"
+                echo one > "$st/session-context/file-history/$CTX_A/$nfc/a"
+                (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl "session-context/file-history/$CTX_A/$nfc/a") || return 1
+                rm -rf "$st/session-context/file-history/$CTX_A/$nfc"
+                mkdir -p "$st/session-context/file-history/$CTX_A/$nfd"
+                echo two > "$st/session-context/file-history/$CTX_A/$nfd/b"
+                (cd "$st" && tar --format=pax -rf ../fixture.tar "session-context/file-history/$CTX_A/$nfd/b") || return 1
+                ;;
+        esac
+        finish_fixture_archive || return 1
+
+        if fs_is_case_insensitive; then
+            before=$(snapshot_tree "$TEST_DIR")
+            for mode in --dry-run -f; do
+                status=0
+                output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+                if [[ "$status" -ne 1 ]]; then
+                    printf '%s\n' "$output"
+                    echo "  Assertion failed: [$variant $mode] expected exit 1 on APFS, got $status"
+                    return 1
+                fi
+                assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                    "[$variant $mode] Refusal should report nothing changed" || return 1
+                assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                    "[$variant $mode] Refused unpack must leave everything intact" || return 1
+                assert_not_exists "$TEST_DIR/work/deep" \
+                    "[$variant $mode] --parents must not create parents on refusal" || return 1
+            done
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+            if [[ "$variant" == nested-sessions ]]; then
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-$nfc.jsonl" 2>/dev/null)" '{"one":1}' \
+                    "[$variant] Linux should restore NFC subagent transcript" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-$nfd.jsonl" 2>/dev/null)" '{"two":2}' \
+                    "[$variant] Linux should restore NFD subagent transcript" || return 1
+            else
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
+                    "[$variant] Linux should restore NFC dir file" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
+                    "[$variant] Linux should restore NFD dir file" || return 1
+            fi
+        fi
+    done
+}
+
+# QA v7 P2-3: missing or capitalized Project/ root must fail during snapshot
+# validation before --force removes an existing destination or creates parents.
+test_context_unpack_missing_or_capitalized_project_root() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/dest" missing_new="$TEST_DIR/work/deep/er/new"
+    local st="$TEST_DIR/stage" archive="$TEST_DIR/fixture.claudepack" variant mode before status output
+    for variant in missing capitalized; do
+        reset_unpack_fixture
+        mkdir -p "$new"
+        echo keep > "$new/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        mkdir -p "$st/session-context/debug"
+        echo low > "$st/session-context/debug/$CTX_A.txt"
+        write_manifest "$st" "$old"
+        rm -rf "$st/project"
+        if [[ "$variant" == missing ]]; then
+            stage_tar -cf manifest.json sessions history-entries.jsonl session-context || return 1
+        else
+            mkdir -p "$st/Project"
+            echo marker > "$st/Project/marker"
+            stage_tar -cf manifest.json Project sessions history-entries.jsonl session-context || return 1
+        fi
+        finish_fixture_archive || return 1
+
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$("$SCRIPT" --unpack "$archive" "$new" -f "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [$variant $mode] expected exit 1, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "missing project/ directory" \
+                "[$variant $mode] Refusal should report missing project/ directory" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[$variant $mode] Existing destination must survive intact" || return 1
+        done
+        status=0
+        output=$("$SCRIPT" --unpack "$archive" "$missing_new" -p -f 2>&1) || status=$?
+        assert_eq "$status" 1 "[$variant -p] expected exit 1" || return 1
+        assert_not_exists "$TEST_DIR/work/deep" "[$variant -p] --parents must not create dirs on refusal" || return 1
+    done
+}
+
+# QA v7 P3: an archive with an empty sessions/ directory will not replace the
+# existing session folder under --force, so storing it there must still succeed.
+test_context_unpack_force_empty_sessions_keeps_session_folder_archive() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local new_enc archive sentinel output arc_before sent_before
+    new_enc=$(encode_path "$new")
+    reset_unpack_fixture
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$new_enc"
+    sentinel="$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+    echo stay > "$sentinel"
+    archive="$MOCK_CLAUDE_DIR/projects/$new_enc/empty.claudepack"
+    stage_minimal_archive "$st" "$old"
+    rm -f "$st/sessions/$CTX_A.jsonl"
+    echo hello > "$st/project/hello.txt"
+    write_archive "$st" "$archive" "$old"
+    arc_before=$(cksum < "$archive")
+    sent_before=$(cat "$sentinel")
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$new/hello.txt" 2>/dev/null)" hello "Project should unpack normally" || return 1
+    assert_eq "$(cksum < "$archive")" "$arc_before" "Archive inside untouched session folder must survive intact" || return 1
+    assert_eq "$(cat "$sentinel" 2>/dev/null)" "$sent_before" "Sentinel inside untouched session folder must survive intact" || return 1
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -5361,6 +5559,11 @@ main() {
         test_context_unpack_unicode_long_s_aliases
         test_context_unpack_unicode_nfc_nfd_collision
         test_dir_is_case_insensitive_ignores_hardlinks
+        # QA v7 regressions (issue #5)
+        test_context_unpack_force_symlink_archive_guard
+        test_context_unpack_pax_nested_sessions_and_dir_prefix_collisions
+        test_context_unpack_missing_or_capitalized_project_root
+        test_context_unpack_force_empty_sessions_keeps_session_folder_archive
     )
 
     # Run specific test or all tests

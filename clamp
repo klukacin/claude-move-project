@@ -2512,6 +2512,152 @@ exact_child_path() {
     return 1
 }
 
+# Resolve $1 to a physical absolute path (following symlinks on the final
+# component and all existing ancestors) for destructive --force guards.
+resolve_physical_path() {
+    local p="$1" depth=0 dir base link
+    while [[ -L "$p" && $depth -lt 40 ]]; do
+        link=$(readlink "$p") || break
+        if [[ "$link" == /* ]]; then
+            p="$link"
+        else
+            dir=$(path_dirname "$p")
+            p="${dir%/}/$link"
+        fi
+        depth=$((depth + 1))
+    done
+    if [[ -d "$p" ]]; then
+        (cd -P "$p" 2>/dev/null && pwd -P) || get_absolute_path "$p"
+        return 0
+    fi
+    dir=$(path_dirname "$p")
+    base=$(basename -- "$p")
+    if [[ -d "$dir" ]]; then
+        dir=$(cd -P "$dir" 2>/dev/null && pwd -P) || dir=$(get_absolute_path "$dir")
+        printf '%s/%s\n' "${dir%/}" "$base"
+        return 0
+    fi
+    get_absolute_path "$p"
+}
+
+# Succeed if archive ($1 lexical abs, $2 physical abs) sits inside existing
+# target $3 (checked against both lexical and physical target paths).
+archive_inside_target() {
+    local archive_abs="$1" archive_phys="$2" target="$3" target_phys
+    [[ -e "$target" || -L "$target" ]] || return 1
+    target_phys=$(resolve_physical_path "$target")
+    path_is_or_under "$archive_abs" "$target" || \
+        path_is_or_under "$archive_phys" "$target" || \
+        path_is_or_under "$archive_abs" "$target_phys" || \
+        path_is_or_under "$archive_phys" "$target_phys"
+}
+
+# Shared predicate: will execute_unpack replace $PROJECTS_DIR/$NEW_ENCODED?
+unpack_will_replace_sessions() {
+    local sdir
+    sdir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
+    [[ -n "$sdir" && -d "$sdir" && ! -L "$sdir" ]] && [[ -n "$(ls -A "$sdir" 2>/dev/null)" ]]
+}
+
+# Print raw member paths from gzipped tar archive $1 without bsdtar's
+# Unicode NFD normalization of PAX path= records (needed so NFC vs NFD pairs
+# under sessions/, session-context/ or extra-dirs/ remain distinct during
+# collision detection). Skips extended headers and macOS AppleDouble metadata.
+archive_raw_member_paths() {
+    local archive="$1"
+    command -v perl >/dev/null 2>&1 || return 1
+    command -v gzip >/dev/null 2>&1 || return 1
+    gzip -dc "$archive" 2>/dev/null | perl -e '
+        use strict;
+        use warnings;
+        binmode(STDIN);
+        binmode(STDOUT);
+        my ($pax_path, $gnu_name);
+        my $read_exact = sub {
+            my ($want) = @_;
+            my $out = "";
+            while (length($out) < $want) {
+                my $r = read(STDIN, my $buf, $want - length($out));
+                last if !$r;
+                $out .= $buf;
+            }
+            return $out;
+        };
+        my $drain = sub {
+            my ($rem) = @_;
+            while ($rem > 0) {
+                my $chunk = $rem > 65536 ? 65536 : $rem;
+                my $r = read(STDIN, my $buf, $chunk);
+                last if !$r;
+                $rem -= $r;
+            }
+        };
+        my $done = 0;
+        while (1) {
+            my $hdr = $read_exact->(512);
+            last if length($hdr) < 512;
+            if ($done) { next; }
+            if ($hdr eq ("\0" x 512)) { $done = 1; next; }
+            my $name = substr($hdr, 0, 100); $name =~ s/\0.*//s;
+            my $size_field = substr($hdr, 124, 12);
+            my $size = 0;
+            if ((ord(substr($size_field, 0, 1)) & 0x80) != 0) {
+                for my $b (unpack("C*", substr($size_field, 1))) { $size = $size * 256 + $b; }
+            } else {
+                $size_field =~ s/[\0 ]//g;
+                $size = length($size_field) ? oct($size_field) : 0;
+            }
+            my $type = substr($hdr, 156, 1);
+            my $magic = substr($hdr, 257, 6);
+            my $prefix = "";
+            if ($magic =~ /^ustar/) {
+                $prefix = substr($hdr, 345, 155); $prefix =~ s/\0.*//s;
+            }
+            my $pad = (512 - ($size % 512)) % 512;
+            if ($type eq "x" || $type eq "L") {
+                my $data = $read_exact->($size);
+                $drain->($pad) if $pad > 0;
+                if ($type eq "x") {
+                    my $pos = 0;
+                    while ($pos < length($data)) {
+                        my $sp = index($data, " ", $pos);
+                        last if $sp < 0;
+                        my $rlen = substr($data, $pos, $sp - $pos);
+                        last if $rlen !~ /^\d+$/ || $rlen <= 0;
+                        my $rec = substr($data, $sp + 1, $rlen - ($sp - $pos) - 1);
+                        $rec =~ s/\n\z//;
+                        if ($rec =~ /^path=(.*)\z/s) { $pax_path = $1; }
+                        $pos += $rlen;
+                    }
+                } else {
+                    $data =~ s/\0.*\z//s;
+                    $gnu_name = $data;
+                }
+                next;
+            }
+            if ($type eq "g" || $type eq "K") {
+                $drain->($size + $pad);
+                next;
+            }
+            my $full = defined($pax_path) ? $pax_path : defined($gnu_name) ? $gnu_name : ($prefix ne "" ? "$prefix/$name" : $name);
+            undef $pax_path; undef $gnu_name;
+            my $skip = 0;
+            my $base = $full; $base =~ s{.*/}{};
+            if ($base =~ /^\._/ && ($type eq "0" || $type eq "\0") && $size >= 4) {
+                my $sig = $read_exact->(4);
+                $drain->($size - 4 + $pad);
+                $skip = 1 if $sig eq "\x00\x05\x16\x07";
+            } else {
+                $drain->($size + $pad);
+            }
+            next if $skip;
+            $full =~ s/\r/\\r/g;
+            $full =~ s/\n/\\n/g;
+            print "$full\n";
+        }
+    '
+}
+
 # Succeed if directory $1 lies on a case-insensitive filesystem. With $2 =
 # probe, $1 must be a writable directory of our own: a marker file is
 # created, looked up with its case changed and removed. Otherwise nothing
@@ -2574,9 +2720,15 @@ dir_is_case_insensitive() {
 # context subdirectory names are pre-seeded so a capitalized member such as
 # Session-Context/ is refused even without a lowercase twin. Nothing is
 # checked when both the extraction and the destination filesystem are
-# case-sensitive. Optional $1 overrides the archive path (snapshot).
+# case-sensitive. Optional $1 overrides the archive path (snapshot) and
+# optional $2 supplies a pre-read plain listing (tar -tzf) to avoid
+# decompressing the archive twice.
 check_archive_case_collisions() {
     local archive="${1:-${UNPACK_SNAPSHOT:-$ARCHIVE_PATH}}"
+    local listing="${2-}" have_listing=false
+    if [[ $# -ge 2 ]]; then
+        have_listing=true
+    fi
     local probe insensitive=false collision p1 p2 cr=$'\r'
     probe=$(mktemp -d)
     if dir_is_case_insensitive "$probe" probe; then
@@ -2589,11 +2741,14 @@ check_archive_case_collisions() {
     fi
     [[ "$insensitive" == true ]] || return 0
 
+    if [[ "$have_listing" == false ]]; then
+        listing=$(LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null) || listing=""
+    fi
+
     # Only the plain listing (exact member names) is needed. awk reads to
     # the end, so no writer is killed by SIGPIPE under pipefail.
-    collision=$({ LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null || true; } | \
-        LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
-            -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' | \
+    collision=$(LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
+            -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$listing" | \
         LC_ALL=C awk '
             BEGIN {
                 seen["sessions"] = "sessions"
@@ -2640,8 +2795,8 @@ check_archive_case_collisions() {
 # exactly once so preview, confirmation and execute all share identical bytes,
 # session IDs and link/special-file refusals.
 prepare_unpack_snapshot() {
-    local names types pairs="" pairs_ok=false dup_ctx archive_unique extracted_count
-    local project_dir sessions_dir cr=$'\r'
+    local names types raw_names raw_ok=false pairs="" pairs_ok=false dup_ctx
+    local archive_unique extracted_count project_dir sessions_dir cr=$'\r'
 
     UNPACK_PREPARED=false
     UNPACK_ARCHIVE_IDS=""
@@ -2663,35 +2818,51 @@ prepare_unpack_snapshot() {
     fi
     UNPACK_ARCHIVE_SIZE=$(du -h "$UNPACK_SNAPSHOT" 2>/dev/null | cut -f1)
 
-    if ! archive_tar -tzf "$UNPACK_SNAPSHOT" manifest.json &>/dev/null; then
+    names=$(LC_ALL=C archive_tar -tzf "$UNPACK_SNAPSHOT" 2>/dev/null) || {
+        log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
+        exit 1
+    }
+    local clean_names
+    clean_names=$(LC_ALL=C sed "s/$cr\$//" <<< "$names")
+    if ! LC_ALL=C grep -qE '^(\./)?manifest\.json$' <<< "$clean_names"; then
         log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
         exit 1
     fi
 
-    check_archive_case_collisions "$UNPACK_SNAPSHOT"
+    check_archive_case_collisions "$UNPACK_SNAPSHOT" "$names"
 
-    names=$(LC_ALL=C archive_tar -tzf "$UNPACK_SNAPSHOT" 2>/dev/null) || {
-        log_error "Failed to read archive listing: $ARCHIVE_PATH"
-        exit 1
-    }
     if types=$(LC_ALL=C archive_tar -tvzf "$UNPACK_SNAPSHOT" 2>/dev/null) && \
         pairs=$(_pair_archive_listings "$names" "$types"); then
         pairs_ok=true
     fi
 
-    # Catch duplicate regular files under session-context/ or extra-dirs/,
-    # including PAX NFC/NFD pairs that bsdtar prints identically.
+    if raw_names=$(archive_raw_member_paths "$UNPACK_SNAPSHOT") && [[ -n "$raw_names" ]]; then
+        raw_ok=true
+    else
+        raw_names="$names"
+    fi
+
+    # Catch duplicate regular files (and, when raw header inspection is
+    # unavailable, duplicate directory records) under session-context/,
+    # extra-dirs/, nested sessions/ paths, or non-ASCII sessions/ entries —
+    # including PAX NFC/NFD pairs that bsdtar prints identically. Identical
+    # ASCII regular sessions/<id>.jsonl duplicates keep existing handling.
     if [[ "$pairs_ok" == true ]]; then
-        dup_ctx=$(LC_ALL=C awk '
-            /^-/ {
+        dup_ctx=$(LC_ALL=C awk -v check_dirs="$([ "$raw_ok" = false ] && echo 1 || echo 0)" '
+            /^[-d] / {
+                rec = substr($0, 1, 1)
+                if (rec == "d" && !check_dirs) next
                 p = substr($0, 3)
                 n = split(p, part, "/")
-                if (n >= 2 && (part[1] == "session-context" || part[1] == "extra-dirs")) {
-                    if (p in seen) {
+                if ((n >= 2 && (part[1] == "session-context" || part[1] == "extra-dirs")) ||
+                    (n >= 3 && part[1] == "sessions") ||
+                    (rec == "-" && n == 2 && part[1] == "sessions" && p ~ /[^ -~]/)) {
+                    key = rec " " p
+                    if (key in seen) {
                         if (dup == "") dup = p
                         next
                     }
-                    seen[p] = 1
+                    seen[key] = 1
                 }
             }
             END { if (dup != "") print dup }' <<< "$pairs") || true
@@ -2708,12 +2879,21 @@ prepare_unpack_snapshot() {
         exit 1
     fi
 
-    # Post-extraction pigeonhole check: if two distinct normalized archive
-    # paths outside project/ collapsed onto one filesystem entry (e.g. APFS
-    # Unicode case folding such as U+017F "ſ" or USTAR/GNU NFC vs NFD), fewer
-    # entries exist on disk than unique archive entries.
+    # Require the exact canonical project/ directory before preview or any
+    # destructive --force deletion in execute_unpack.
+    project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
+    if [[ -z "$project_dir" || ! -d "$project_dir" || -L "$project_dir" ]]; then
+        log_error "Invalid archive: missing project/ directory"
+        log_error "Refusing to unpack: nothing was changed"
+        exit 1
+    fi
+
+    # Post-extraction pigeonhole check using raw member names (preserving
+    # NFC vs NFD bytes in PAX archives): if two distinct normalized archive
+    # paths outside project/ (or their directory prefixes) collapsed onto one
+    # filesystem entry, fewer entries exist on disk than unique archive paths.
     archive_unique=$(LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
-        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$names" | \
+        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$raw_names" | \
         LC_ALL=C awk '
             $0 == "" || $0 == "." { next }
             {
@@ -2730,12 +2910,7 @@ prepare_unpack_snapshot() {
                 }
             }
             END { print count + 0 }') || archive_unique=0
-    project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
-    if [[ -n "$project_dir" ]]; then
-        extracted_count=$(find "$TEMP_DIR" -mindepth 1 \( -path "$project_dir" -o -path "$project_dir/*" \) -prune -o -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
-    else
-        extracted_count=$(find "$TEMP_DIR" -mindepth 1 -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
-    fi
+    extracted_count=$(find "$TEMP_DIR" -mindepth 1 \( -path "$project_dir" -o -path "$project_dir/*" \) -prune -o -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
     if [[ "$extracted_count" -lt "$archive_unique" ]]; then
         log_error "Archive contains paths that collapse to one entry on this filesystem"
         log_error "Refusing to unpack: nothing was changed"
@@ -2814,13 +2989,18 @@ validate_unpack() {
         exit 1
     fi
 
-    # Refuse an archive living inside a directory --force would delete
-    local archive_abs
-    archive_abs=$(get_absolute_path "$ARCHIVE_PATH")
-    if [[ "$FORCE" == true ]] && { path_is_or_under "$archive_abs" "$DEST_ABS" || path_is_or_under "$archive_abs" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
-        log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
-        log_error "Move the archive out of the target directory before unpacking with --force."
-        exit 1
+    # Refuse an archive living (lexically or physically through symlinks)
+    # inside a directory --force would actually delete.
+    local archive_abs archive_phys
+    if [[ "$FORCE" == true ]]; then
+        archive_abs=$(get_absolute_path "$ARCHIVE_PATH")
+        archive_phys=$(resolve_physical_path "$ARCHIVE_PATH")
+        if archive_inside_target "$archive_abs" "$archive_phys" "$DEST_ABS" || \
+            { unpack_will_replace_sessions && archive_inside_target "$archive_abs" "$archive_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
+            log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
+            log_error "Move the archive out of the target directory before unpacking with --force."
+            exit 1
+        fi
     fi
 }
 
@@ -3596,14 +3776,18 @@ execute_unpack() {
         log_verbose "Created parent directories: $(path_dirname "$DEST_ABS")"
     fi
     project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
+    if [[ -z "$project_dir" || ! -d "$project_dir" || -L "$project_dir" ]]; then
+        log_error "Invalid archive: missing project/ directory"
+        exit 1
+    fi
     log_info "Copying project to destination..."
-    cp -R "${project_dir:-$TEMP_DIR/project}" "$DEST_ABS"
+    cp -R "$project_dir" "$DEST_ABS"
     PROJECT_FOLDER_MOVED=true
     log_success "Copied project to: $DEST_ABS"
 
     # Step 6: Copy sessions with new encoded path
-    sessions_dir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
-    if [[ -n "$sessions_dir" && -d "$sessions_dir" && ! -L "$sessions_dir" ]] && [[ -n "$(ls -A "$sessions_dir" 2>/dev/null)" ]]; then
+    if unpack_will_replace_sessions; then
+        sessions_dir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
         # Remove existing session folder if force
         if [[ -d "$PROJECTS_DIR/$NEW_ENCODED" && "$FORCE" == true ]]; then
             rm -rf "$PROJECTS_DIR/$NEW_ENCODED"

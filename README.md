@@ -374,10 +374,13 @@ What each operation does:
   or `extra-dirs/`, and symlinked target directories are refused, and an
   entry that already exists is kept (with a warning), never overwritten.
   `--dry-run` shows what would be restored: validation copies the archive to
-  a private snapshot, classifies and extracts it once, and reuses that exact
-  snapshot and classification through confirmation and restore. An archive
-  inside a destination or session directory that `--force` would remove is
-  refused before anything is deleted. If
+  a private snapshot, checks that an exact `project/` directory exists,
+  classifies and extracts it once, and reuses that exact snapshot and
+  classification through confirmation and restore. An archive located
+  (directly or through a symlink) inside a destination or session directory
+  that `--force` will actually remove is refused before anything is deleted;
+  an archive inside an untouched session folder (when the archive's
+  `sessions/` is empty) is left alone. If
   the unpack fails later, the restored entries and any context directories
   it created are removed again. Archives made by older clamp versions unpack
   as before.
@@ -401,9 +404,10 @@ or the destination filesystem is case-insensitive (macOS APFS), `--unpack`
 and its `--dry-run` refuse such an archive before any write (even before
 `--parents` creates a directory) and name the two colliding `sessions/`,
 `session-context/` or `extra-dirs/` paths; Unicode collisions (such as
-U+017F `ſ` aliases or NFC vs NFD names under `session-context/` or
-`extra-dirs/`) are likewise refused before any write, and exact directory
-entry lookups ignore aliases of canonical folders. On a case-sensitive
+U+017F `ſ` aliases or NFC vs NFD names in `sessions/`, `session-context/`
+or `extra-dirs/`, including PAX archives and directory prefixes) are
+likewise refused before any write, and exact directory entry lookups ignore
+aliases of canonical folders. On a case-sensitive
 filesystem all distinct names are restored (multiply hard-linked pairs
 such as `a` and `A` in one directory do not count as case-insensitive).
 
