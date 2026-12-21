@@ -2085,8 +2085,8 @@ parse_args() {
                 ;;
             --from)
                 shift
-                if [[ $# -eq 0 ]]; then
-                    log_error "--from requires a path argument"
+                if [[ $# -eq 0 || -z "$1" ]]; then
+                    log_error "--from requires a non-empty path argument"
                     exit 1
                 fi
                 FIX_FROM="$1"
@@ -2094,8 +2094,8 @@ parse_args() {
                 ;;
             --to)
                 shift
-                if [[ $# -eq 0 ]]; then
-                    log_error "--to requires a path argument"
+                if [[ $# -eq 0 || -z "$1" ]]; then
+                    log_error "--to requires a non-empty path argument"
                     exit 1
                 fi
                 FIX_TO="$1"
@@ -2236,7 +2236,7 @@ parse_args() {
             log_error "Cannot combine --here with --$OPERATION"
             exit 1
         fi
-        if [[ "$arg1_set" == false ]]; then
+        if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
             log_error "Source path required with --here"
             echo "Usage: clamp --here <source>"
             exit 1
@@ -2251,12 +2251,12 @@ parse_args() {
     # Validate argument count based on operation
     case "$OPERATION" in
         move)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Source path required"
                 echo "Use --help for usage information"
                 exit 1
             fi
-            if [[ "$arg2_set" == false ]]; then
+            if [[ "$arg2_set" == false || -z "$ARG2" ]]; then
                 log_error "Destination path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -2265,7 +2265,7 @@ parse_args() {
             DESTINATION="$ARG2"
             ;;
         remove)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Project path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -2277,7 +2277,7 @@ parse_args() {
             SOURCE="$ARG1"
             ;;
         pack)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Project path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -2285,16 +2285,20 @@ parse_args() {
             SOURCE="$ARG1"
             # Archive path is optional, default generated in validate
             if [[ "$arg2_set" == true ]]; then
+                if [[ -z "$ARG2" ]]; then
+                    log_error "Archive path cannot be empty"
+                    exit 1
+                fi
                 ARCHIVE_PATH="$ARG2"
             fi
             ;;
         unpack)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Archive path required"
                 echo "Use --help for usage information"
                 exit 1
             fi
-            if [[ "$arg2_set" == false ]]; then
+            if [[ "$arg2_set" == false || -z "$ARG2" ]]; then
                 log_error "Destination path required"
                 echo "Use --help for usage information"
                 exit 1
@@ -2308,6 +2312,10 @@ parse_args() {
         fix)
             # Optional: single path arg or --from/--to
             if [[ "$arg1_set" == true ]]; then
+                if [[ -z "$ARG1" ]]; then
+                    log_error "Project path cannot be empty"
+                    exit 1
+                fi
                 FIX_TO="$ARG1"
             fi
             ;;
@@ -2318,7 +2326,7 @@ parse_args() {
             # No arguments required
             ;;
         info)
-            if [[ "$arg1_set" == false ]]; then
+            if [[ "$arg1_set" == false || -z "$ARG1" ]]; then
                 log_error "Project path required"
                 echo "Usage: clamp --info <project-path>"
                 exit 1
@@ -2617,8 +2625,8 @@ exact_child_path() {
 resolve_physical_path() {
     local p="$1" depth=0 dir base link
     while [[ -L "$p" && $depth -lt 40 ]]; do
-        if link=$(readlink "$p" && printf x); then
-            link="${link%$'\nx'}"
+        if link=$(readlink -n "$p" && printf x); then
+            link="${link%x}"
         else
             break
         fi
@@ -3146,6 +3154,10 @@ prepare_unpack_snapshot() {
 
 # Validate inputs for unpack operation
 validate_unpack() {
+    if [[ -z "$DESTINATION" ]]; then
+        log_error "Destination path required"
+        exit 1
+    fi
     reject_newline_path "Destination path" "$DESTINATION"
 
     # Validate archive exists and is readable
@@ -3213,14 +3225,26 @@ validate_unpack() {
         archive_abs="${archive_abs%$'\nx'}"
         archive_phys=$(resolve_physical_path "$ARCHIVE_PATH" && printf x)
         archive_phys="${archive_phys%$'\nx'}"
+        if [[ -z "$archive_phys" || ! -e "$archive_phys" || ! "$archive_phys" -ef "$ARCHIVE_PATH" ]]; then
+            log_error "Could not verify physical path of archive before --force deletion: $ARCHIVE_PATH"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
         if archive_inside_target "$archive_abs" "$archive_phys" "$DEST_ABS" || \
             { unpack_will_replace_sessions && archive_inside_target "$archive_abs" "$archive_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
             log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
             log_error "Move the archive out of the target directory before unpacking with --force."
             exit 1
         fi
-        temp_abs=$(get_absolute_path "$TEMP_DIR")
-        temp_phys=$(resolve_physical_path "$TEMP_DIR")
+        temp_abs=$(get_absolute_path "$TEMP_DIR" && printf x)
+        temp_abs="${temp_abs%$'\nx'}"
+        temp_phys=$(resolve_physical_path "$TEMP_DIR" && printf x)
+        temp_phys="${temp_phys%$'\nx'}"
+        if [[ -z "$temp_phys" || ! -d "$temp_phys" || ! "$temp_phys" -ef "$TEMP_DIR" ]]; then
+            log_error "Could not verify physical path of temporary extraction directory before --force deletion: $TEMP_DIR"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
         if archive_inside_target "$temp_abs" "$temp_phys" "$DEST_ABS" || \
             { unpack_will_replace_sessions && archive_inside_target "$temp_abs" "$temp_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
             log_error "Temporary extraction directory is inside a directory that --force would remove: $TEMP_DIR"
@@ -4916,32 +4940,48 @@ execute_fix_auto() {
         # Try to find the project by name on disk using common locations
         local matches=""
         local match_seen=""
+        local skipped_lf=false
 
         # Search for directories with same name in common parent locations
         local bp_parent
-        bp_parent=$(path_dirname "$bp")
+        parent_dir_exact "$bp"
+        bp_parent="$REPLY"
         local bp_grandparent
-        bp_grandparent=$(path_dirname "$bp_parent")
+        parent_dir_exact "$bp_parent"
+        bp_grandparent="$REPLY"
 
         # Look in parent directory and grandparent directory
         for search_dir in "$bp_parent" "$bp_grandparent" "$HOME" "$HOME/Documents" "$HOME/Projects" "$HOME/projects" "$HOME/code" "$HOME/dev" "$HOME/workspace"; do
             if [[ -d "$search_dir" ]]; then
-                while IFS= read -r match; do
+                while IFS= read -r -d '' match; do
+                    if [[ "$match" == *$'\n'* ]]; then
+                        skipped_lf=true
+                        continue
+                    fi
                     [[ -d "$match" ]] || continue
                     local match_abs
-                    match_abs=$(get_absolute_path "$match")
+                    match_abs=$(get_absolute_path "$match" && printf x) || continue
+                    match_abs="${match_abs%$'\nx'}"
+                    if [[ "$match_abs" == *$'\n'* ]]; then
+                        skipped_lf=true
+                        continue
+                    fi
                     # Don't match the broken path itself, deduplicate
                     if [[ "$match_abs" != "$bp" ]] && ! _list_has "$match_seen" "$match_abs"; then
                         matches="${matches}${matches:+$'\n'}${match_abs}"
                         match_seen="${match_seen}${match_seen:+$'\n'}${match_abs}"
                     fi
-                done < <(find "$search_dir" -maxdepth 3 -type d -name "$bp_name" 2>/dev/null)
+                done < <(find "$search_dir" -maxdepth 3 -type d -name "$bp_name" -print0 2>/dev/null)
             fi
         done
 
         local match_count=0
         if [[ -n "$matches" ]]; then
             match_count=$(echo "$matches" | wc -l | tr -d ' ')
+        fi
+
+        if [[ "$skipped_lf" == true ]]; then
+            log_warn "Skipped candidate directory path(s) containing a newline character (project paths cannot contain newlines)"
         fi
 
         if [[ $match_count -eq 0 ]]; then
