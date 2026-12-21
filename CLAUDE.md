@@ -153,7 +153,10 @@ commits each fix before the next, so rollback covers only the fix in progress.
     refusing an archive or extracted `TEMP_DIR` located lexically or
     physically through symlinks inside a `--force` destination or a session
     folder that `unpack_will_replace_sessions` confirms will be replaced).
-    It copies `ARCHIVE_PATH` to a private snapshot, reads `tar -tz` once
+    It copies `ARCHIVE_PATH` to a private snapshot (canonicalizing both
+    `UNPACK_SNAPSHOT` and `TEMP_DIR` via `resolve_physical_path` so
+    deleting a target with `--force` cannot invalidate indirect `TMPDIR`
+    paths such as `../scratch` or symlinked intermediate hops), reads `tar -tz` once
     and checks `manifest.json`, runs `check_archive_case_collisions`
     reusing that listing (via `unpack_fs_is_case_insensitive` /
     `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
@@ -164,7 +167,9 @@ commits each fix before the next, so rollback covers only the fix in progress.
     non-ASCII `sessions/` names (and duplicate directory records if raw
     header parsing is unavailable), extracts once into `TEMP_DIR`,
     requires an exact real `project/` directory before any destructive
-    step, checks raw tar member paths (`archive_raw_member_paths`, honoring
+    step, refuses non-ASCII paths outside `project/` conservatively when
+    `TEMP_DIR` is case-sensitive while `$PROJECTS_DIR` or `$CLAUDE_DIR` is
+    case-insensitive (`_listing_has_non_ascii_non_project`), checks raw tar member paths (`archive_raw_member_paths`, honoring
     PAX `size=` overrides, escaping `\`, CR and LF reversibly, avoiding
     `bsdtar` NFD normalization of PAX `path=` records, skipping AppleDouble
     `._*` headers and checking completeness against non-AppleDouble

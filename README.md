@@ -374,7 +374,7 @@ What each operation does:
   or `extra-dirs/`, and symlinked target directories are refused, and an
   entry that already exists is kept (with a warning), never overwritten.
   `--dry-run` shows what would be restored: validation copies the archive to
-  a private snapshot, checks that an exact `project/` directory exists,
+  a private snapshot (canonicalized to a physical path), checks that an exact `project/` directory exists,
   classifies and extracts it once, and reuses that exact snapshot and
   classification through confirmation and restore. An archive or temporary
   extraction directory (`TMPDIR`) located (directly or through a symlink)
@@ -409,7 +409,10 @@ U+017F `ſ` aliases or NFC vs NFD names in `sessions/`, `session-context/`
 or `extra-dirs/`, including PAX archives and directory prefixes) are
 likewise refused before any write (on a case-insensitive filesystem, archives
 with non-ASCII or backslash-escaped paths outside `project/` require `perl`
-and `gzip` to verify raw member names, and are refused if either is absent),
+and `gzip` to verify raw member names, and are refused if either is absent;
+when extracting on a case-sensitive temp directory for a case-insensitive
+destination, non-ASCII paths outside `project/` are refused conservatively
+unless `TMPDIR` is set on the destination filesystem),
 and exact directory entry lookups ignore
 aliases of canonical folders. On a case-sensitive
 filesystem all distinct names are restored (multiply hard-linked pairs

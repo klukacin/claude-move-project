@@ -1268,13 +1268,15 @@ snapshot_tree() {
     local root="$1"
     (
         cd "$root" || exit 1
-        find . -print | LC_ALL=C sort | while IFS= read -r p; do
-            if [[ -f "$p" ]]; then
-                printf '%s %s %s\n' "$p" "$(path_mode "$p")" "$(cksum < "$p")"
+        find . -print0 | while IFS= read -r -d '' p; do
+            if [[ -L "$p" ]]; then
+                printf '%q %s -> %q\n' "$p" "$(path_mode "$p")" "$(readlink "$p")"
+            elif [[ -f "$p" ]]; then
+                printf '%q %s %s\n' "$p" "$(path_mode "$p")" "$(cksum < "$p")"
             else
-                printf '%s/ %s\n' "$p" "$(path_mode "$p")"
+                printf '%q/ %s\n' "$p" "$(path_mode "$p")"
             fi
-        done
+        done | LC_ALL=C sort
     )
 }
 
@@ -5610,6 +5612,160 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
     fi
 }
 
+# QA v9 P2-1: when extraction runs on a case-sensitive temp dir for a
+# case-insensitive destination, non-ASCII paths outside project/ must be
+# refused conservatively before any write while pure ASCII archives pass.
+test_context_unpack_mixed_fs_non_ascii_guard() {
+    local long_s old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local u_arc="$TEST_DIR/unicode.claudepack" a_arc="$TEST_DIR/ascii.claudepack" output status
+    long_s=$(printf '\305\277')
+    reset_unpack_fixture
+
+    # Helper unit checks (literal backslash is ASCII when check_bs=0, flagged when check_bs=1)
+    status=0
+    clamp_helper _listing_has_non_ascii_non_project $'sessions/escaped\\n\nproject/caf\303\251' 0 || status=$?
+    assert_eq "$status" 1 "ASCII backslash and project/ non-ASCII must pass raw check" || return 1
+    status=0
+    clamp_helper _listing_has_non_ascii_non_project "sessions/agent-${long_s}.jsonl" 0 || status=$?
+    assert_eq "$status" 0 "Non-ASCII session path must be detected" || return 1
+    status=0
+    clamp_helper _listing_has_non_ascii_non_project 'session-context/debug/\303\251' 1 || status=$?
+    assert_eq "$status" 0 "Escaped tar -tzf non-project path must be detected when check_bs=1" || return 1
+
+    # Build a non-ASCII archive and a pure ASCII control
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/sessions/$CTX_A/subagents"
+    printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl) || return 1
+    rm -f "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    printf '{"two":2}\n' > "$st/sessions/$CTX_A/subagents/agent-${long_s}.jsonl"
+    (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-${long_s}.jsonl") || return 1
+    gzip -c "$TEST_DIR/fixture.tar" > "$u_arc" || return 1
+    rm -f "$TEST_DIR/fixture.tar"
+
+    rm -rf "$st/sessions/$CTX_A"
+    mkdir -p "$st/session-context/debug"
+    echo plain > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$a_arc" "$old"
+
+    # Simulate case-sensitive temp probe + case-insensitive destination
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$u_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 1 "Mixed-FS non-ASCII archive must be refused" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "case-sensitive temp directory and a case-insensitive destination" \
+        "Refusal should explain the mixed-filesystem guard" || return 1
+    assert_not_exists "$TEST_DIR/work/deep" "No parent directory may be created on refusal" || return 1
+
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        PARENTS=true
+        FORCE=true
+        dir_is_case_insensitive() {
+            [[ "${2:-}" == probe ]] && return 1
+            return 0
+        }
+        trap cleanup EXIT
+        prepare_unpack_snapshot
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$a_arc" "$new" 2>&1) || status=$?
+    assert_eq "$status" 0 "Mixed-FS pure ASCII control must still pass" || { printf '%s\n' "$output"; return 1; }
+}
+
+# QA v9 P2-2: indirect TMPDIR paths ("$new/../scratch" or via an intermediate
+# symlink inside a target deleted by --force) must be canonicalized so unpack
+# completes without breaking TEMP_DIR or leaking extracted trees.
+test_context_unpack_force_resolves_indirect_tmpdir() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" new_enc variant probe output scratch leaked
+    new_enc=$(encode_path "$new")
+
+    reset_unpack_fixture
+    mkdir -p "$TEST_DIR/scratch" "$TEST_DIR/outside"
+    probe=$(TMPDIR="$TEST_DIR/scratch" mktemp -d)
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ "$probe" != "$TEST_DIR/scratch"/* ]]; then
+        log_skip "Platform mktemp ignored TMPDIR override"
+        return 0
+    fi
+
+    for variant in dotdot-dest link-in-dest link-in-session; do
+        reset_unpack_fixture
+        rm -rf "$TEST_DIR/scratch" "$TEST_DIR/outside" "$TEST_DIR/tmp-link"
+        mkdir -p "$new" "$MOCK_CLAUDE_DIR/projects/$new_enc" "$TEST_DIR/scratch" "$TEST_DIR/outside"
+        echo keep-dest > "$new/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        echo ok > "$st/project/ok.txt"
+        mkdir -p "$st/session-context/debug"
+        echo low > "$st/session-context/debug/$CTX_A.txt"
+        write_archive "$st" "$archive" "$old"
+
+        case "$variant" in
+            dotdot-dest)
+                mkdir -p "$TEST_DIR/work/scratch"
+                scratch="$new/../scratch"
+                ;;
+            link-in-dest)
+                make_test_symlink "$TEST_DIR/outside" "$new/link" || return $?
+                make_test_symlink "$new/link" "$TEST_DIR/tmp-link" || return $?
+                scratch="$TEST_DIR/tmp-link"
+                ;;
+            link-in-session)
+                make_test_symlink "$TEST_DIR/outside" "$MOCK_CLAUDE_DIR/projects/$new_enc/link" || return $?
+                make_test_symlink "$MOCK_CLAUDE_DIR/projects/$new_enc/link" "$TEST_DIR/tmp-link" || return $?
+                scratch="$TEST_DIR/tmp-link"
+                ;;
+        esac
+        output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$new/ok.txt" 2>/dev/null)" ok "[$variant] Project should unpack cleanly" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low "[$variant] Context should restore cleanly" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' "[$variant] Transcript should restore cleanly" || return 1
+        leaked=$(find "$TEST_DIR/work/scratch" "$TEST_DIR/scratch" "$TEST_DIR/outside" -mindepth 1 -maxdepth 1 2>/dev/null)
+        assert_eq "$leaked" "" "[$variant] No extracted TEMP_DIR should leak" || return 1
+    done
+}
+
+# QA v9 P3: snapshot_tree must detect content changes inside filenames ending
+# with a literal newline and produce zero stderr.
+test_snapshot_tree_detects_lf_filename_change() {
+    local d="$TEST_DIR/lf-snap" err_file="$TEST_DIR/lf-snap.err" s1 s2
+    rm -rf "$d" "$err_file"
+    mkdir -p "$d"
+    echo abc > "$d/"$'file\n'
+    s1=$(snapshot_tree "$d" 2> "$err_file")
+    assert_eq "$(cat "$err_file")" "" "snapshot_tree must emit no stderr on LF filenames" || return 1
+    echo xyz > "$d/"$'file\n'
+    s2=$(snapshot_tree "$d" 2> "$err_file")
+    assert_eq "$(cat "$err_file")" "" "snapshot_tree must emit no stderr on second run" || return 1
+    if [[ "$s1" == "$s2" ]]; then
+        echo "  Assertion failed: snapshot_tree treated abc and xyz in LF filename as equal"
+        return 1
+    fi
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -5840,6 +5996,10 @@ main() {
         test_context_unpack_pax_size_override_does_not_truncate_raw_check
         test_context_unpack_force_refuses_tmpdir_inside_targets
         test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs
+        # QA v9 regressions (issue #5)
+        test_context_unpack_mixed_fs_non_ascii_guard
+        test_context_unpack_force_resolves_indirect_tmpdir
+        test_snapshot_tree_detects_lf_filename_change
     )
 
     # Run specific test or all tests

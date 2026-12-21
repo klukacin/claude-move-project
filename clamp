@@ -521,7 +521,11 @@ rewrite_paths_in_session_jsonls() {
         folders+=("$PROJECTS_DIR/$NEW_ENCODED")
     fi
 
-    TRANSCRIPT_BACKUP_DIR=$(mktemp -d)
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        TRANSCRIPT_BACKUP_DIR=$(TMPDIR="$(path_dirname "$TEMP_DIR")" mktemp -d)
+    else
+        TRANSCRIPT_BACKUP_DIR=$(mktemp -d)
+    fi
     marker="__clamp_${TRANSCRIPT_BACKUP_DIR##*/}_"
     find "${folders[@]}" -type f -name '*.jsonl' -print0 > "$TRANSCRIPT_BACKUP_DIR/files"
 
@@ -2713,6 +2717,20 @@ dir_is_case_insensitive() {
     return 1
 }
 
+# Succeed if listing $1 contains any non-ASCII path outside project/.
+# When $2 is 1 (e.g. escaped tar -tzf output), a literal backslash also counts.
+_listing_has_non_ascii_non_project() {
+    local listing="$1" check_bs="${2:-0}"
+    LC_ALL=C awk -v check_bs="$check_bs" '{
+            p = $0
+            sub(/^(\/|\.\/)+/, "", p)
+            split(p, a, "/")
+            if (a[1] == "" || a[1] == "project") next
+            if (p ~ /[^ -~]/ || (check_bs && p ~ /\\/)) f = 1
+        }
+        END { exit !f }' <<< "$listing"
+}
+
 # Succeed if either the temporary extraction filesystem or a destination
 # directory ($PROJECTS_DIR / $CLAUDE_DIR) is case-insensitive.
 unpack_fs_is_case_insensitive() {
@@ -2832,7 +2850,7 @@ check_archive_case_collisions() {
 prepare_unpack_snapshot() {
     local names types raw_names raw_ok=false pairs="" pairs_ok=false dup_ctx
     local non_ad_names_count raw_count archive_unique archive_unique_names archive_unique_raw
-    local extracted_count project_dir sessions_dir cr=$'\r'
+    local extracted_count project_dir sessions_dir snap_phys temp_phys cr=$'\r'
 
     UNPACK_PREPARED=false
     UNPACK_ARCHIVE_IDS=""
@@ -2848,6 +2866,10 @@ prepare_unpack_snapshot() {
     fi
 
     UNPACK_SNAPSHOT=$(mktemp)
+    snap_phys=$(resolve_physical_path "$UNPACK_SNAPSHOT")
+    if [[ -n "$snap_phys" && -f "$snap_phys" && "$snap_phys" -ef "$UNPACK_SNAPSHOT" ]]; then
+        UNPACK_SNAPSHOT="$snap_phys"
+    fi
     if ! cp "$ARCHIVE_PATH" "$UNPACK_SNAPSHOT"; then
         log_error "Failed to read archive file: $ARCHIVE_PATH"
         exit 1
@@ -2888,13 +2910,7 @@ prepare_unpack_snapshot() {
     # refuse archives with non-ASCII or escaped names outside project/ so
     # leaf-only PAX Unicode directory prefixes cannot silently merge.
     if [[ "$raw_ok" == false ]] && unpack_fs_is_case_insensitive; then
-        if LC_ALL=C awk '{
-                p = $0
-                sub(/^(\/|\.\/)+/, "", p)
-                split(p, a, "/")
-                if (a[1] != "" && a[1] != "project" && p ~ /[^ -~]|\\/) f = 1
-            }
-            END { exit !f }' <<< "$clean_names"; then
+        if _listing_has_non_ascii_non_project "$clean_names" 1; then
             log_error "Cannot verify raw archive member names for Unicode collisions on a case-insensitive filesystem (requires perl and gzip)"
             log_error "Refusing to unpack: nothing was changed"
             exit 1
@@ -2933,6 +2949,10 @@ prepare_unpack_snapshot() {
     fi
 
     TEMP_DIR=$(mktemp -d)
+    temp_phys=$(resolve_physical_path "$TEMP_DIR")
+    if [[ -n "$temp_phys" && -d "$temp_phys" && "$temp_phys" -ef "$TEMP_DIR" ]]; then
+        TEMP_DIR="$temp_phys"
+    fi
     if ! archive_tar -xzf "$UNPACK_SNAPSHOT" -C "$TEMP_DIR"; then
         log_error "Failed to extract archive: $ARCHIVE_PATH"
         exit 1
@@ -2945,6 +2965,21 @@ prepare_unpack_snapshot() {
         log_error "Invalid archive: missing project/ directory"
         log_error "Refusing to unpack: nothing was changed"
         exit 1
+    fi
+
+    # Mixed filesystems (case-sensitive temp dir + case-insensitive destination):
+    # the extraction count cannot detect Unicode case-folding or normalization
+    # collisions that only happen when copying to the destination, so refuse
+    # non-ASCII paths outside project/ conservatively before any target write.
+    if ! dir_is_case_insensitive "$TEMP_DIR" probe && \
+        { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
+        if { [[ "$raw_ok" == true ]] && _listing_has_non_ascii_non_project "$raw_names" 0; } || \
+            { [[ "$raw_ok" == false ]] && _listing_has_non_ascii_non_project "$clean_names" 1; }; then
+            log_error "Archive contains non-ASCII paths outside project/ that cannot be safely verified across a case-sensitive temp directory and a case-insensitive destination"
+            log_error "Set TMPDIR on the destination filesystem or rename non-ASCII session/context entries first."
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
     fi
 
     # Post-extraction pigeonhole check keeping both independent lower bounds:
