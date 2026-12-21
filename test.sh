@@ -4716,7 +4716,7 @@ test_context_unpack_case_changed_sessions_hardlink() {
             mkdir "$st/sessions"
             printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
             stage_tar -rf sessions history-entries.jsonl session-context || return 1
-            pair="Sessions and sessions"
+            pair="sessions and Sessions"
         fi
         finish_fixture_archive || return 1
         verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
@@ -4793,6 +4793,74 @@ test_context_unpack_hardlinked_context_entry() {
             "[$variant] Unpack should restore what the preview announced" || return 1
         assert_not_exists "$gone" "[$variant] A hard-linked entry must not be restored" || return 1
     done
+}
+
+# QA v5 APFS hardening: capitalized context roots without a lowercase twin
+# (e.g. Session-Context/debug/<id>.txt) must be refused on case-insensitive
+# filesystems, and case-variant legacy entry names in extra-dirs/ must be
+# ignored by exact basename match on both platforms.
+test_context_unpack_case_variant_context_hardlink() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" old_enc upper_enc new_enc verbose output
+    old_enc=$(encode_path "$old")
+    upper_enc=$(printf '%s\n' "$old_enc" | tr 'a-z' 'A-Z')
+    new_enc=$(encode_path "$new")
+
+    # Case 1: Session-Context/debug/<A>.txt hard link with no lowercase session-context/
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo '{}' > "$st/project/marker"
+    mkdir -p "$st/Session-Context/debug"
+    if ! ln "$st/project/marker" "$st/Session-Context/debug/$CTX_A.txt" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    write_manifest "$st" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl Session-Context || return 1
+    finish_fixture_archive || return 1
+    verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+    if ! grep -q "^h.* Session-Context/debug/$CTX_A\.txt link to project/marker\$" <<< "$verbose"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+    if fs_is_case_insensitive; then
+        assert_case_collision_refused "$archive" "$new" "session-context and Session-Context" || return 1
+    else
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+            "[Session-Context] Hard-linked log must not be restored" || return 1
+    fi
+
+    # Case 2: extra-dirs/debug/<UPPER_ENCODED> hard link when manifest has lowercase encoded_path
+    if [[ "$upper_enc" == "$old_enc" ]]; then
+        return 0
+    fi
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"regular":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo '{}' > "$st/project/marker"
+    mkdir -p "$st/extra-dirs/debug"
+    if ! ln "$st/project/marker" "$st/extra-dirs/debug/$upper_enc" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    write_manifest "$st" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl extra-dirs || return 1
+    finish_fixture_archive || return 1
+    verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+    if ! grep -q "^h.* extra-dirs/debug/$upper_enc link to project/marker\$" <<< "$verbose"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+    output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_lacks "$output" "Legacy Per-Project Directories" \
+        "[extra-dirs upper] Preview must ignore case-variant legacy entry" || return 1
+    output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Restored 0 session-linked context item(s) and 0 legacy context entr(ies)" \
+        "[extra-dirs upper] Unpack must not restore case-variant legacy entry" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$new_enc" \
+        "[extra-dirs upper] Case-variant legacy hard link must not be restored" || return 1
 }
 
 # QA v5 P2-3: GNU tar does not match "./session-context/..." members with
@@ -5039,6 +5107,7 @@ main() {
         test_context_unpack_case_distinct_transcripts
         test_context_unpack_case_changed_sessions_hardlink
         test_context_unpack_hardlinked_context_entry
+        test_context_unpack_case_variant_context_hardlink
         test_context_unpack_dot_prefixed_context
         test_dir_is_case_insensitive_read_only
     )

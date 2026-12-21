@@ -156,7 +156,10 @@ commits each fix before the next, so rollback covers only the fix in progress.
     case-insensitive, one `LC_ALL=C awk` pass over the normalized
     `tar -tz` names refuses (exit 1, nothing changed) two different
     spellings of one ASCII-case-folded `sessions/`, `session-context/` or
-    `extra-dirs/` path or directory prefix. Identical spellings pass.
+    `extra-dirs/` path or directory prefix. Canonical lowercase root and
+    known context subdirectory names are pre-seeded so capitalized members
+    such as `Session-Context/` are refused even without a lowercase twin.
+    Identical spellings pass.
   - `show_preview_unpack` extracts the whole archive into `TEMP_DIR` (a
     failed extraction exits 1); a dry run removes it, a real unpack reuses
     it in `execute_unpack`. Both run `restore_archived_context` on the same
@@ -174,7 +177,9 @@ commits each fix before the next, so rollback covers only the fix in progress.
     is neither regular nor a directory (both trees on failure).
   - `restore_archived_context` refuses symlinked or non-directory top-level
     members, restores only known entries of archived sessions, refuses
-    symlinks and then the unsafe entries, keeps existing entries and
+    symlinks and then the unsafe entries, matches `extra-dirs/<dir>/<OLD_ENCODED>`
+    by exact basename (ignoring case-variant names on case-insensitive
+    filesystems), keeps existing entries and
     records created ones in `UNPACK_CREATED` and created context parents
     in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
 - Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never

@@ -1689,7 +1689,7 @@ mkdir_tracked_parent() {
 # existing entry is always kept, never overwritten.
 restore_archived_context() {
     local root="$1" apply="$2" ids="$3" unsafe="${4:-}"
-    local sub dir base entry name id target extra top
+    local sub dir base entry candidate name id target extra top
     local special="Not restoring archive entry that is or contains a link or special file"
     local restore_context=true restore_legacy=true
     CONTEXT_RESTORE_NEW=0
@@ -1763,9 +1763,16 @@ restore_archived_context() {
         return 0
     fi
     for extra in "${EXTRA_DIRS[@]}"; do
-        entry="$root/extra-dirs/$extra/$OLD_ENCODED"
-        [[ -e "$entry" || -L "$entry" ]] || continue
-        [[ ! -L "$root/extra-dirs/$extra" ]] || continue
+        [[ -d "$root/extra-dirs/$extra" && ! -L "$root/extra-dirs/$extra" ]] || continue
+        entry=""
+        for candidate in "$root/extra-dirs/$extra"/* "$root/extra-dirs/$extra"/.[!.]*; do
+            [[ -e "$candidate" || -L "$candidate" ]] || continue
+            if [[ "${candidate##*/}" == "$OLD_ENCODED" ]]; then
+                entry="$candidate"
+                break
+            fi
+        done
+        [[ -n "$entry" ]] || continue
         base="$CLAUDE_DIR/$extra"
         target="$base/$NEW_ENCODED"
         if contains_symlink "$entry"; then
@@ -2521,8 +2528,11 @@ dir_is_case_insensitive() {
 # Sessions/<id>.jsonl beside the regular sessions/<id>.jsonl). Every member
 # path and each of its directory prefixes is compared, ASCII case folded,
 # after normalizing "./", "//", "/./", a leading "/" and a trailing "/";
-# identical spellings never collide. Nothing is checked when both the
-# extraction and the destination filesystem are case-sensitive.
+# identical spellings never collide. Canonical lowercase root and known
+# context subdirectory names are pre-seeded so a capitalized member such as
+# Session-Context/ is refused even without a lowercase twin. Nothing is
+# checked when both the extraction and the destination filesystem are
+# case-sensitive.
 check_archive_case_collisions() {
     local probe insensitive=false collision p1 p2 cr=$'\r'
     probe=$(mktemp -d)
@@ -2542,6 +2552,20 @@ check_archive_case_collisions() {
         LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
             -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' | \
         LC_ALL=C awk '
+            BEGIN {
+                seen["sessions"] = "sessions"
+                seen["session-context"] = "session-context"
+                seen["extra-dirs"] = "extra-dirs"
+                seen["session-context/file-history"] = "session-context/file-history"
+                seen["session-context/todos"] = "session-context/todos"
+                seen["session-context/tasks"] = "session-context/tasks"
+                seen["session-context/debug"] = "session-context/debug"
+                seen["session-context/session-env"] = "session-context/session-env"
+                seen["extra-dirs/file-history"] = "extra-dirs/file-history"
+                seen["extra-dirs/todos"] = "extra-dirs/todos"
+                seen["extra-dirs/shell-snapshots"] = "extra-dirs/shell-snapshots"
+                seen["extra-dirs/debug"] = "extra-dirs/debug"
+            }
             found { next }
             {
                 n = split($0, part, "/")
