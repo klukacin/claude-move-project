@@ -6318,6 +6318,178 @@ test_fix_auto_skips_lf_candidate_preserves_plain_sibling() {
     rm -rf "$lf_dir" "$TEST_DIR/found"
 }
 
+# QA v14 P1: --unpack --force must fail closed when readlink fails on any hop,
+# when symlink resolution hits the depth limit, or when resolve_physical_path
+# returns an unresolved symlink, while an ordinary external link chain succeeds.
+test_unpack_force_refuses_readlink_failure_and_unresolved_symlink() {
+    local old="$TEST_DIR/work/orig" dest="$TEST_DIR/work/dest"
+    local old_enc dest_enc base_arc target_arc mid link ext_arc ext_mid ext_link
+    local badbin real_readlink fault mode output status
+    old_enc=$(encode_path "$old")
+    dest_enc=$(encode_path "$dest")
+    base_arc="$TEST_DIR/base.claudepack"
+    ext_arc="$TEST_DIR/ext.claudepack"
+    target_arc="$dest/a.claudepack"
+    mid="$TEST_DIR/mid"
+    link="$TEST_DIR/link"
+    ext_mid="$TEST_DIR/ext-mid"
+    ext_link="$TEST_DIR/ext-link"
+    badbin="$TEST_DIR/badbin"
+    real_readlink=$(command -v readlink)
+
+    reset_unpack_fixture
+    rm -rf "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc" "$base_arc" "$ext_arc" \
+        "$mid" "$link" "$ext_mid" "$ext_link" "$badbin" "$TEST_DIR/loop-a" "$TEST_DIR/loop-b"
+    mkdir -p "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+    echo orig-marker > "$old/README.md"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+    output=$("$SCRIPT" --pack "$old" "$base_arc" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    rm -rf "$old" "$MOCK_CLAUDE_DIR/projects/$old_enc"
+
+    mkdir -p "$dest" "$MOCK_CLAUDE_DIR/projects/$dest_enc" "$badbin"
+    cp "$base_arc" "$target_arc" || return 1
+    echo keep-dest > "$dest/keep.txt"
+    echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt"
+    make_test_symlink "$target_arc" "$mid" || return $?
+    make_test_symlink "$mid" "$link" || return $?
+
+    for fault in fail-hop1 fail-hop2 fail-all; do
+        case "$fault" in
+            fail-hop1)
+                cat > "$badbin/readlink" <<EOF
+#!/bin/bash
+if [[ "\${1:-}" == -n && "\${2:-}" == "$link" ]]; then exit 1; fi
+exec "$real_readlink" "\$@"
+EOF
+                ;;
+            fail-hop2)
+                cat > "$badbin/readlink" <<EOF
+#!/bin/bash
+if [[ "\${1:-}" == -n && "\${2:-}" == "$mid" ]]; then exit 1; fi
+exec "$real_readlink" "\$@"
+EOF
+                ;;
+            fail-all)
+                cat > "$badbin/readlink" <<EOF
+#!/bin/bash
+exit 127
+EOF
+                ;;
+        esac
+        chmod +x "$badbin/readlink"
+        for mode in --dry-run ""; do
+            status=0
+            if [[ -n "$mode" ]]; then
+                output=$(PATH="$badbin:$PATH" "$SCRIPT" --unpack "$link" "$dest" "$mode" -f 2>&1) || status=$?
+            else
+                output=$(PATH="$badbin:$PATH" "$SCRIPT" --unpack "$link" "$dest" -f 2>&1) || status=$?
+            fi
+            assert_eq "$status" 1 "[$fault $mode] Must fail closed on readlink failure" || { printf '%s\n' "$output"; return 1; }
+            assert_output_has "$output" "Could not verify physical path of archive" \
+                "[$fault $mode] Refusal should explain archive physical-path verification failure" || return 1
+            cmp -s "$base_arc" "$target_arc" || { echo "  Assertion failed: [$fault $mode] Archive bytes changed"; return 1; }
+            if [[ ! "$link" -ef "$target_arc" ]]; then
+                echo "  Assertion failed: [$fault $mode] Symlink no longer matches target archive"
+                return 1
+            fi
+            assert_eq "$(cat "$dest/keep.txt" 2>/dev/null)" keep-dest "[$fault $mode] Destination sentinel must stay intact" || return 1
+            assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt" 2>/dev/null)" keep-sess "[$fault $mode] Session sentinel must stay intact" || return 1
+        done
+    done
+
+    # Depth-limit symlink loop must fail resolve_physical_path
+    make_test_symlink "$TEST_DIR/loop-b" "$TEST_DIR/loop-a" || return $?
+    make_test_symlink "$TEST_DIR/loop-a" "$TEST_DIR/loop-b" || return $?
+    status=0
+    output=$(bash -c 'source "$1"; resolve_physical_path "$2"' _ "$SCRIPT" "$TEST_DIR/loop-a" 2>&1) || status=$?
+    assert_eq "$status" 1 "Symlink loop must fail resolve_physical_path" || { printf '%s\n' "$output"; return 1; }
+
+    # Unresolved symlink returned by resolve_physical_path must be rejected by validate_unpack
+    status=0
+    output=$(bash -c '
+        source "$1"
+        CLAUDE_DIR="$2"
+        PROJECTS_DIR="$2/projects"
+        HISTORY_FILE="$2/history.jsonl"
+        ARCHIVE_PATH="$3"
+        DESTINATION="$4"
+        FORCE=true
+        trap cleanup EXIT
+        real_rpp=$(declare -f resolve_physical_path)
+        eval "${real_rpp/resolve_physical_path/__real_resolve_physical_path}"
+        resolve_physical_path() {
+            if [[ "$1" == "$ARCHIVE_PATH" ]]; then
+                printf "%s\n" "$ARCHIVE_PATH"
+                return 0
+            fi
+            __real_resolve_physical_path "$@"
+        }
+        validate_unpack
+    ' _ "$SCRIPT" "$MOCK_CLAUDE_DIR" "$link" "$dest" 2>&1) || status=$?
+    assert_eq "$status" 1 "Unresolved symlink from resolve_physical_path must be refused" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Could not verify physical path of archive" \
+        "Unresolved symlink refusal should mention archive physical-path verification" || return 1
+    assert_eq "$(cat "$dest/keep.txt" 2>/dev/null)" keep-dest "Destination sentinel must stay intact after unresolved-link refusal" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/keep.txt" 2>/dev/null)" keep-sess "Session sentinel must stay intact after unresolved-link refusal" || return 1
+
+    # Ordinary external symlink chain control must still succeed
+    cp "$base_arc" "$ext_arc" || return 1
+    make_test_symlink "$ext_arc" "$ext_mid" || return $?
+    make_test_symlink "$ext_mid" "$ext_link" || return $?
+    output=$("$SCRIPT" --unpack "$ext_link" "$dest" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$dest/README.md" 2>/dev/null)" orig-marker "External symlink chain should unpack cleanly" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$dest_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$dest")\"}" \
+        "External symlink chain should rewrite transcript cwd" || return 1
+    rm -rf "$base_arc" "$ext_arc" "$mid" "$link" "$ext_mid" "$ext_link" "$badbin" "$TEST_DIR/loop-a" "$TEST_DIR/loop-b"
+}
+
+# QA v14 P2: automatic --fix must compare basenames literally so skipping an
+# LF candidate with a glob metacharacter (like demo?) never leaves a wildcard
+# match (demoX) as the sole candidate.
+test_fix_auto_literal_basename_ignores_wildcards_with_lf() {
+    local old="$TEST_DIR/old/demo?" old_enc lf_dir="$TEST_DIR/"$'new\n'
+    local demox="$TEST_DIR/unrelated/demoX" demox_enc found="$TEST_DIR/found/demo?" found_enc output
+    old_enc=$(encode_path "$old")
+    demox_enc=$(encode_path "$demox")
+    found_enc=$(encode_path "$found")
+
+    reset_unpack_fixture
+    rm -rf "$TEST_DIR/new" "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"
+    mkdir -p "$MOCK_CLAUDE_DIR/projects/$old_enc" "$TEST_DIR/new" "$lf_dir/demo?" "$demox"
+    echo keep-demox > "$demox/keep.txt"
+    printf '{"project":"%s","session":"s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/history.jsonl"
+    printf '{"cwd":"%s"}\n' "$(json_esc "$old")" > "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl"
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix --dry-run -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Dry-run auto-fix must warn about skipped LF literal match" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Dry-run auto-fix must not treat demoX as a match for demo?" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_lacks "$output" "demoX" "Dry-run auto-fix must not propose wildcard match demoX" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_eq "$(cat "$demox/keep.txt" 2>/dev/null)" keep-demox "Dry-run must keep demoX intact" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$demox_enc" "Dry-run must not create demoX session folder" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Auto-fix must warn about skipped LF literal match" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_has "$output" "No matching directory found" "Auto-fix must not treat demoX as a match for demo?" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_output_lacks "$output" "demoX" "Auto-fix must not propose wildcard match demoX" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_eq "$(cat "$demox/keep.txt" 2>/dev/null)" keep-demox "Auto-fix must keep demoX intact" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$demox_enc" "Auto-fix must not move session to demoX" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$old\"" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$old_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$old")\"}" \
+        "Broken transcript must stay intact when only LF and wildcard directories exist" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated"; return 1; }
+
+    # Valid literal control alongside both LF literal and wildcard decoy
+    mkdir -p "$found"
+    output=$(HOME="$TEST_DIR" "$SCRIPT" --fix -f 2>&1) || { printf '%s\n' "$output"; rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_output_has "$output" "containing a newline character" "Control auto-fix should still warn about skipped LF candidate" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_contains "$MOCK_CLAUDE_DIR/history.jsonl" "\"project\":\"$found\"" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$found_enc/$CTX_A.jsonl" 2>/dev/null)" "{\"cwd\":\"$(json_esc "$found")\"}" \
+        "Control auto-fix must rewrite transcript to literal demo?" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_eq "$(cat "$demox/keep.txt" 2>/dev/null)" keep-demox "Control auto-fix must keep demoX intact" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    assert_not_exists "$MOCK_CLAUDE_DIR/projects/$demox_enc" "Control auto-fix must leave demoX session folder absent" || { rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"; return 1; }
+    rm -rf "$lf_dir" "$TEST_DIR/unrelated" "$TEST_DIR/found"
+}
+
 # QA v9 P3: snapshot_tree must detect content changes inside filenames ending
 # with a literal newline and produce zero stderr.
 test_snapshot_tree_detects_lf_filename_change() {
@@ -6584,6 +6756,9 @@ main() {
         test_unpack_force_lf_symlink_chain_archive_guard
         test_unpack_force_rejects_empty_destination
         test_fix_auto_skips_lf_candidate_preserves_plain_sibling
+        # QA v14 regressions (issue #5)
+        test_unpack_force_refuses_readlink_failure_and_unresolved_symlink
+        test_fix_auto_literal_basename_ignores_wildcards_with_lf
     )
 
     # Run specific test or all tests
