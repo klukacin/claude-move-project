@@ -111,6 +111,11 @@ NEW_ENCODED=""
 # Additional state for pack/unpack operations
 TEMP_DIR=""
 ARCHIVE_PATH=""
+UNPACK_SNAPSHOT=""
+UNPACK_ARCHIVE_SIZE=""
+UNPACK_ARCHIVE_IDS=""
+UNPACK_UNSAFE_CONTEXT=""
+UNPACK_PREPARED=false
 HISTORY_MODIFIED=false
 
 # Options
@@ -1689,17 +1694,32 @@ mkdir_tracked_parent() {
 # existing entry is always kept, never overwritten.
 restore_archived_context() {
     local root="$1" apply="$2" ids="$3" unsafe="${4:-}"
-    local sub dir base entry candidate name id target extra top
+    local sc_root ed_root sub dir base extra_dir entry name id target extra top
     local special="Not restoring archive entry that is or contains a link or special file"
     local restore_context=true restore_legacy=true
     CONTEXT_RESTORE_NEW=0
     CONTEXT_RESTORE_KEPT=0
     LEGACY_RESTORE=()
+    sc_root=$(exact_child_path "$root" "session-context" 2>/dev/null || true)
+    ed_root=$(exact_child_path "$root" "extra-dirs" 2>/dev/null || true)
     # The top-level members themselves must be real directories: a symlinked
     # root would make every descendant check run on files outside the
-    # extracted archive
+    # extracted archive. Exact directory-entry lookup ignores Unicode or case
+    # aliases on case-insensitive filesystems (e.g. U+017F "ſession-context").
     for top in session-context extra-dirs; do
-        if [[ -L "$root/$top" ]] || [[ -e "$root/$top" && ! -d "$root/$top" ]]; then
+        local top_path="$sc_root"
+        if [[ "$top" == extra-dirs ]]; then
+            top_path="$ed_root"
+        fi
+        if [[ -z "$top_path" ]]; then
+            if [[ "$top" == session-context ]]; then
+                restore_context=false
+            else
+                restore_legacy=false
+            fi
+            continue
+        fi
+        if [[ -L "$top_path" ]] || [[ -e "$top_path" && ! -d "$top_path" ]]; then
             log_warn "Not restoring archive member that is a symlink or not a directory: $top"
             if [[ "$top" == session-context ]]; then
                 restore_context=false
@@ -1717,8 +1737,8 @@ restore_archived_context() {
     done
     for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
         [[ "$restore_context" == true ]] || break
-        dir="$root/session-context/$sub"
-        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        dir=$(exact_child_path "$sc_root" "$sub" 2>/dev/null || true)
+        [[ -n "$dir" && -d "$dir" && ! -L "$dir" ]] || continue
         if _list_has "$unsafe" "session-context/$sub"; then
             log_warn "$special: session-context/$sub"
             continue
@@ -1763,15 +1783,9 @@ restore_archived_context() {
         return 0
     fi
     for extra in "${EXTRA_DIRS[@]}"; do
-        [[ -d "$root/extra-dirs/$extra" && ! -L "$root/extra-dirs/$extra" ]] || continue
-        entry=""
-        for candidate in "$root/extra-dirs/$extra"/* "$root/extra-dirs/$extra"/.[!.]*; do
-            [[ -e "$candidate" || -L "$candidate" ]] || continue
-            if [[ "${candidate##*/}" == "$OLD_ENCODED" ]]; then
-                entry="$candidate"
-                break
-            fi
-        done
+        extra_dir=$(exact_child_path "$ed_root" "$extra" 2>/dev/null || true)
+        [[ -n "$extra_dir" && -d "$extra_dir" && ! -L "$extra_dir" ]] || continue
+        entry=$(exact_child_path "$extra_dir" "$OLD_ENCODED" 2>/dev/null || true)
         [[ -n "$entry" ]] || continue
         base="$CLAUDE_DIR/$extra"
         target="$base/$NEW_ENCODED"
@@ -1880,10 +1894,14 @@ cleanup() {
     local exit_code=$?
     local keep_transcript_backups=false
 
-    # Always clean up temp directory if it exists
+    # Always clean up temp directory and immutable unpack snapshot if present
     if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
         rm -rf "$TEMP_DIR"
         log_verbose "Cleaned up temp directory: $TEMP_DIR"
+    fi
+    if [[ -n "$UNPACK_SNAPSHOT" && -f "$UNPACK_SNAPSHOT" ]]; then
+        rm -f "$UNPACK_SNAPSHOT"
+        UNPACK_SNAPSHOT=""
     fi
 
     # Only perform rollback if an operation actually started modifying state
@@ -2479,13 +2497,29 @@ archive_tar() {
     esac
 }
 
+# Print "$1/$2" if and only if directory $1 contains a direct entry whose
+# exact basename equals $2 (never matching case or Unicode aliases on APFS).
+exact_child_path() {
+    local dir="$1" want="$2" cand
+    [[ -d "$dir" && ! -L "$dir" ]] || return 1
+    for cand in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [[ -e "$cand" || -L "$cand" ]] || continue
+        if [[ "${cand##*/}" == "$want" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Succeed if directory $1 lies on a case-insensitive filesystem. With $2 =
 # probe, $1 must be a writable directory of our own: a marker file is
 # created, looked up with its case changed and removed. Otherwise nothing
 # is written: the nearest existing directory is used, and one of its
 # entries with an ASCII letter (or else its own name) is looked up with
 # the ASCII case of every letter toggled; the two names must be one file
-# (-ef), and neither may be a symlink.
+# (-ef), neither may be a symlink, and pairs that both appear in readdir
+# (hard links on a case-sensitive filesystem) are skipped as ambiguous.
 dir_is_case_insensitive() {
     local dir="$1" mode="${2:-}" cur parent entry name toggled result=1
     if [[ "$mode" == probe ]]; then
@@ -2507,16 +2541,24 @@ dir_is_case_insensitive() {
         name="${entry##*/}"
         [[ "$name" == *[A-Za-z]* ]] || continue
         toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
-        [[ -e "$cur/$toggled" && ! -L "$cur/$toggled" && "$entry" -ef "$cur/$toggled" ]]
-        return
+        if [[ -e "$cur/$toggled" && ! -L "$cur/$toggled" && "$entry" -ef "$cur/$toggled" ]]; then
+            if exact_child_path "$cur" "$toggled" >/dev/null; then
+                continue
+            fi
+            return 0
+        fi
+        return 1
     done
     name="${cur##*/}"
     parent=$(path_dirname "$cur")
     if [[ -n "$name" && "$name" == *[A-Za-z]* && ! -L "$cur" && "$parent" != "$cur" ]]; then
         toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
-        toggled="${parent%/}/$toggled"
-        [[ -e "$toggled" && ! -L "$toggled" && "$cur" -ef "$toggled" ]]
-        return
+        if [[ -e "${parent%/}/$toggled" && ! -L "${parent%/}/$toggled" && "$cur" -ef "${parent%/}/$toggled" ]]; then
+            if exact_child_path "$parent" "$toggled" >/dev/null; then
+                return 1
+            fi
+            return 0
+        fi
     fi
     return 1
 }
@@ -2532,8 +2574,9 @@ dir_is_case_insensitive() {
 # context subdirectory names are pre-seeded so a capitalized member such as
 # Session-Context/ is refused even without a lowercase twin. Nothing is
 # checked when both the extraction and the destination filesystem are
-# case-sensitive.
+# case-sensitive. Optional $1 overrides the archive path (snapshot).
 check_archive_case_collisions() {
+    local archive="${1:-${UNPACK_SNAPSHOT:-$ARCHIVE_PATH}}"
     local probe insensitive=false collision p1 p2 cr=$'\r'
     probe=$(mktemp -d)
     if dir_is_case_insensitive "$probe" probe; then
@@ -2548,7 +2591,7 @@ check_archive_case_collisions() {
 
     # Only the plain listing (exact member names) is needed. awk reads to
     # the end, so no writer is killed by SIGPIPE under pipefail.
-    collision=$({ LC_ALL=C archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null || true; } | \
+    collision=$({ LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null || true; } | \
         LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
             -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' | \
         LC_ALL=C awk '
@@ -2593,6 +2636,129 @@ check_archive_case_collisions() {
     exit 1
 }
 
+# Copy ARCHIVE_PATH to a private snapshot, validate, classify and extract it
+# exactly once so preview, confirmation and execute all share identical bytes,
+# session IDs and link/special-file refusals.
+prepare_unpack_snapshot() {
+    local names types pairs="" pairs_ok=false dup_ctx archive_unique extracted_count
+    local project_dir sessions_dir cr=$'\r'
+
+    UNPACK_PREPARED=false
+    UNPACK_ARCHIVE_IDS=""
+    UNPACK_UNSAFE_CONTEXT=""
+    UNPACK_ARCHIVE_SIZE=""
+    if [[ -n "$UNPACK_SNAPSHOT" && -f "$UNPACK_SNAPSHOT" ]]; then
+        rm -f "$UNPACK_SNAPSHOT"
+        UNPACK_SNAPSHOT=""
+    fi
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+        rm -rf "$TEMP_DIR"
+        TEMP_DIR=""
+    fi
+
+    UNPACK_SNAPSHOT=$(mktemp)
+    if ! cp "$ARCHIVE_PATH" "$UNPACK_SNAPSHOT"; then
+        log_error "Failed to read archive file: $ARCHIVE_PATH"
+        exit 1
+    fi
+    UNPACK_ARCHIVE_SIZE=$(du -h "$UNPACK_SNAPSHOT" 2>/dev/null | cut -f1)
+
+    if ! archive_tar -tzf "$UNPACK_SNAPSHOT" manifest.json &>/dev/null; then
+        log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
+        exit 1
+    fi
+
+    check_archive_case_collisions "$UNPACK_SNAPSHOT"
+
+    names=$(LC_ALL=C archive_tar -tzf "$UNPACK_SNAPSHOT" 2>/dev/null) || {
+        log_error "Failed to read archive listing: $ARCHIVE_PATH"
+        exit 1
+    }
+    if types=$(LC_ALL=C archive_tar -tvzf "$UNPACK_SNAPSHOT" 2>/dev/null) && \
+        pairs=$(_pair_archive_listings "$names" "$types"); then
+        pairs_ok=true
+    fi
+
+    # Catch duplicate regular files under session-context/ or extra-dirs/,
+    # including PAX NFC/NFD pairs that bsdtar prints identically.
+    if [[ "$pairs_ok" == true ]]; then
+        dup_ctx=$(LC_ALL=C awk '
+            /^-/ {
+                p = substr($0, 3)
+                n = split(p, part, "/")
+                if (n >= 2 && (part[1] == "session-context" || part[1] == "extra-dirs")) {
+                    if (p in seen) {
+                        if (dup == "") dup = p
+                        next
+                    }
+                    seen[p] = 1
+                }
+            }
+            END { if (dup != "") print dup }' <<< "$pairs") || true
+        if [[ -n "$dup_ctx" ]]; then
+            log_error "Archive contains colliding context entries on this filesystem: $dup_ctx"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
+    fi
+
+    TEMP_DIR=$(mktemp -d)
+    if ! archive_tar -xzf "$UNPACK_SNAPSHOT" -C "$TEMP_DIR"; then
+        log_error "Failed to extract archive: $ARCHIVE_PATH"
+        exit 1
+    fi
+
+    # Post-extraction pigeonhole check: if two distinct normalized archive
+    # paths outside project/ collapsed onto one filesystem entry (e.g. APFS
+    # Unicode case folding such as U+017F "ſ" or USTAR/GNU NFC vs NFD), fewer
+    # entries exist on disk than unique archive entries.
+    archive_unique=$(LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
+        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$names" | \
+        LC_ALL=C awk '
+            $0 == "" || $0 == "." { next }
+            {
+                n = split($0, part, "/")
+                if (n == 0 || part[1] == "project") next
+                pref = ""
+                for (i = 1; i <= n; i++) {
+                    if (part[i] == "") continue
+                    pref = (pref == "") ? part[i] : pref "/" part[i]
+                    if (!(pref in seen)) {
+                        seen[pref] = 1
+                        count++
+                    }
+                }
+            }
+            END { print count + 0 }') || archive_unique=0
+    project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
+    if [[ -n "$project_dir" ]]; then
+        extracted_count=$(find "$TEMP_DIR" -mindepth 1 \( -path "$project_dir" -o -path "$project_dir/*" \) -prune -o -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
+    else
+        extracted_count=$(find "$TEMP_DIR" -mindepth 1 -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
+    fi
+    if [[ "$extracted_count" -lt "$archive_unique" ]]; then
+        log_error "Archive contains paths that collapse to one entry on this filesystem"
+        log_error "Refusing to unpack: nothing was changed"
+        exit 1
+    fi
+
+    sessions_dir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
+    if [[ "$pairs_ok" == true && -n "$sessions_dir" ]]; then
+        UNPACK_ARCHIVE_IDS=$(LC_ALL=C comm -12 \
+            <(_session_ids_from_pairs "$pairs" | LC_ALL=C sort -u) \
+            <(session_ids_in "$sessions_dir" | LC_ALL=C sort -u))
+    fi
+    if [[ "$pairs_ok" == true ]]; then
+        UNPACK_UNSAFE_CONTEXT=$(_unsafe_context_from_pairs "$pairs")
+    else
+        UNPACK_UNSAFE_CONTEXT=$(printf '%s\n' session-context extra-dirs)
+    fi
+
+    rm -f "$UNPACK_SNAPSHOT"
+    UNPACK_SNAPSHOT=""
+    UNPACK_PREPARED=true
+}
+
 # Validate inputs for unpack operation
 validate_unpack() {
     # Validate archive exists and is readable
@@ -2601,24 +2767,16 @@ validate_unpack() {
         exit 1
     fi
 
-    # Validate archive is a valid claudepack (tar.gz with manifest)
-    if ! archive_tar -tzf "$ARCHIVE_PATH" manifest.json &>/dev/null; then
-        log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
-        exit 1
-    fi
+    # Snapshot, validate, classify and extract once before any target write
+    prepare_unpack_snapshot
 
-    # Before --parents creates anything
-    check_archive_case_collisions
-
-    # Resolve destination path
+    # Resolve destination path (defer mkdir -p for --parents until execution)
     local dest_parent
     dest_parent=$(path_dirname "$DESTINATION")
     if [[ ! -d "$dest_parent" ]]; then
         if [[ "$PARENTS" == true ]]; then
-            if [[ "$DRY_RUN" == false ]]; then
-                mkdir -p "$dest_parent"
-                log_verbose "Created parent directories: $dest_parent"
-            else
+            NEED_CREATE_PARENTS=true
+            if [[ "$DRY_RUN" == true ]]; then
                 log_info "Would create parent directories: $dest_parent"
             fi
         else
@@ -2653,6 +2811,15 @@ validate_unpack() {
     if [[ -d "$PROJECTS_DIR/$NEW_ENCODED" && "$FORCE" != true ]]; then
         log_error "Session folder already exists: $PROJECTS_DIR/$NEW_ENCODED"
         echo "Use --force to overwrite"
+        exit 1
+    fi
+
+    # Refuse an archive living inside a directory --force would delete
+    local archive_abs
+    archive_abs=$(get_absolute_path "$ARCHIVE_PATH")
+    if [[ "$FORCE" == true ]] && { path_is_or_under "$archive_abs" "$DEST_ABS" || path_is_or_under "$archive_abs" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
+        log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
+        log_error "Move the archive out of the target directory before unpacking with --force."
         exit 1
     fi
 }
@@ -2921,22 +3088,13 @@ manifest_value() {
         sed -e "s/^\"$key\"[[:space:]]*:[[:space:]]*\"//" -e 's/"$//' | json_unescape_stream || true
 }
 
-# Print "<type> <path>" for every record of the archive, in archive order:
-# <type> is the first character of the record's mode in the verbose
-# listing (tar -tvz: "-" regular, "d" directory, "h" hard link, "l"
-# symlink, ...) and <path> its exact member name from the plain listing
-# (tar -tz), paired line for line, with a CR line end (Windows) stripped
-# and "//", "/./", a leading "./", a trailing "/." and a trailing "/"
-# normalized. No later verbose column is parsed, so owner names with
-# spaces, date formats and link annotations do not matter. Fails (and
-# prints nothing) unless both listings succeed with the same number of
-# lines and every verbose line starts with a mode.
-archive_paired_records() {
-    local names types cr=$'\r'
+# Pair plain listing ($1) and verbose listing ($2) line by line into
+# "<type> <normalized_path>" records. Fails unless both are non-empty, have
+# equal line counts and every verbose line starts with a valid mode string.
+_pair_archive_listings() {
+    local names="$1" types="$2" cr=$'\r'
     local mode_re='^[a-zA-Z?-][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]'
-    names=$(LC_ALL=C archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null) || return 1
-    types=$(LC_ALL=C archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null) || return 1
-    [[ -n "$names" ]] || return 1
+    [[ -n "$names" && -n "$types" ]] || return 1
     [[ "$(wc -l <<< "$names")" -eq "$(wc -l <<< "$types")" ]] || return 1
     if LC_ALL=C grep -vqE "$mode_re" <<< "$types"; then
         return 1
@@ -2946,17 +3104,17 @@ archive_paired_records() {
             -e ':a' -e 's|/\./|/|' -e 'ta' -e 's|^(.) /(\./)*|\1 |' -e 's|/\.$||' -e 's|/$||'
 }
 
-# Print the session IDs of the regular <id>.jsonl transcripts in the
-# archive's sessions/ member, sorted and unique. Only a regular file is a
-# transcript. Records come from archive_paired_records; if its listings
-# do not validate, no ID is printed. An ID qualifies if a regular record
-# sessions/<id>.jsonl exists and no other record (hard link, symlink,
-# directory, ...) has that normalized name; a member such as
-# "sessions/<id>.jsonl copy/" has another name. The unpack preview and the
-# restore both use this policy, so they agree on what is restored.
-archive_session_ids() {
-    local pairs regular special
-    pairs=$(archive_paired_records) || return 0
+# Print "<type> <path>" for every record of the archive, in archive order.
+# Optional $1 overrides the archive path (defaults to snapshot or ARCHIVE_PATH).
+archive_paired_records() {
+    local archive="${1:-${UNPACK_SNAPSHOT:-$ARCHIVE_PATH}}" names types
+    names=$(LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null) || return 1
+    types=$(LC_ALL=C archive_tar -tvzf "$archive" 2>/dev/null) || return 1
+    _pair_archive_listings "$names" "$types"
+}
+
+_session_ids_from_pairs() {
+    local pairs="$1" regular special
     regular=$(LC_ALL=C sed -nE 's|^- sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
     special=$(LC_ALL=C sed -nE -e '/^- /d' -e 's|^. sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
     LC_ALL=C comm -23 <(printf '%s\n' "$regular") <(printf '%s\n' "$special") | while IFS= read -r id; do
@@ -2964,22 +3122,37 @@ archive_session_ids() {
     done
 }
 
+# Print the session IDs of the regular <id>.jsonl transcripts in the
+# archive's sessions/ member, sorted and unique. Only a regular file is a
+# transcript. Records come from archive_paired_records; if its listings
+# do not validate, no ID is printed. An ID qualifies if a regular record
+# sessions/<id>.jsonl exists and no other record (hard link, symlink,
+# directory, ...) has that normalized name; a member such as
+# "sessions/<id>.jsonl copy/" has another name. Optional $1 overrides path.
+archive_session_ids() {
+    local pairs
+    pairs=$(archive_paired_records "${1:-}") || return 0
+    _session_ids_from_pairs "$pairs"
+}
+
+_unsafe_context_from_pairs() {
+    local pairs="$1"
+    LC_ALL=C sed -nE -e '/^[-d] /d' \
+        -e 's#^. ((session-context|extra-dirs)(/[^/]+)?(/[^/]+)?)(/.*)?$#\1#p' <<< "$pairs" | LC_ALL=C sort -u
+}
+
 # Print the session-context/ and extra-dirs/ entries that must not be
 # restored because a record at or under them is neither a regular file nor
 # a directory (a hard link, symlink, FIFO or device), sorted and unique.
-# An entry is named by at most three path components: "session-context",
-# "session-context/<dir>", "session-context/<dir>/<entry>", "extra-dirs",
-# "extra-dirs/<dir>" or "extra-dirs/<dir>/<encoded>". When the listings do
-# not validate (archive_paired_records), both trees are printed, so
-# nothing of them is restored. Preview and restore share this list.
+# An entry is named by at most three path components. When the listings do
+# not validate, both trees are printed, so nothing of them is restored.
 archive_unsafe_context_entries() {
     local pairs
-    if ! pairs=$(archive_paired_records); then
+    if ! pairs=$(archive_paired_records "${1:-}"); then
         printf '%s\n' session-context extra-dirs
         return 0
     fi
-    LC_ALL=C sed -nE -e '/^[-d] /d' \
-        -e 's#^. ((session-context|extra-dirs)(/[^/]+)?(/[^/]+)?)(/.*)?$#\1#p' <<< "$pairs" | LC_ALL=C sort -u
+    _unsafe_context_from_pairs "$pairs"
 }
 
 # Show preview for unpack operation
@@ -2992,29 +3165,29 @@ show_preview_unpack() {
     fi
     echo ""
 
-    # Extract the whole archive once. The preview reads exactly what the
-    # restore copies (a selective extraction misses "./"-prefixed members
-    # on GNU tar and hard links to other members); a real unpack reuses it.
-    TEMP_DIR=$(mktemp -d)
-    if ! archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"; then
-        log_error "Failed to extract archive: $ARCHIVE_PATH"
-        exit 1
+    # Reuse the immutable snapshot extracted during validate_unpack
+    if [[ "$UNPACK_PREPARED" != true ]]; then
+        prepare_unpack_snapshot
     fi
 
     local original_path=""
     local pack_date=""
     local pack_version=""
-    if [[ -f "$TEMP_DIR/manifest.json" ]]; then
+    local manifest_path=""
+    manifest_path=$(exact_child_path "$TEMP_DIR" "manifest.json" 2>/dev/null || true)
+    if [[ -n "$manifest_path" && -f "$manifest_path" ]]; then
         # Parse JSON with grep/sed (avoiding jq dependency)
         # Handle both "key":"value" and "key": "value" formats
-        original_path=$(manifest_value original_path "$TEMP_DIR/manifest.json")
-        pack_date=$(grep -o '"pack_date"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"pack_date"[[:space:]]*:[[:space:]]*"//;s/"$//')
-        pack_version=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"version"[[:space:]]*:[[:space:]]*"//;s/"$//')
-        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        original_path=$(manifest_value original_path "$manifest_path")
+        pack_date=$(grep -o '"pack_date"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"pack_date"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        pack_version=$(grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"version"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
     fi
 
-    local archive_size
-    archive_size=$(du -h "$ARCHIVE_PATH" 2>/dev/null | cut -f1)
+    local archive_size="${UNPACK_ARCHIVE_SIZE:-}"
+    if [[ -z "$archive_size" ]]; then
+        archive_size=$(du -h "$ARCHIVE_PATH" 2>/dev/null | cut -f1)
+    fi
     echo "Archive:"
     echo "  Path: $ARCHIVE_PATH"
     echo "  Size: $archive_size"
@@ -3042,15 +3215,12 @@ show_preview_unpack() {
     fi
 
     # Session-linked context and legacy entries (older archives have
-    # neither): the same condition, IDs and refusals as execute_unpack
-    local ids unsafe
-    if [[ -e "$TEMP_DIR/session-context" || -L "$TEMP_DIR/session-context" || \
-        -e "$TEMP_DIR/extra-dirs" || -L "$TEMP_DIR/extra-dirs" ]]; then
-        ids=$(LC_ALL=C comm -12 \
-            <(archive_session_ids | LC_ALL=C sort -u) \
-            <(session_ids_in "$TEMP_DIR/sessions" | LC_ALL=C sort -u))
-        unsafe=$(archive_unsafe_context_entries)
-        restore_archived_context "$TEMP_DIR" false "$ids" "$unsafe"
+    # neither): reuse the exact cached IDs and refusals from the snapshot
+    local sc_root ed_root
+    sc_root=$(exact_child_path "$TEMP_DIR" "session-context" 2>/dev/null || true)
+    ed_root=$(exact_child_path "$TEMP_DIR" "extra-dirs" 2>/dev/null || true)
+    if [[ -n "$sc_root" || -n "$ed_root" ]]; then
+        restore_archived_context "$TEMP_DIR" false "$UNPACK_ARCHIVE_IDS" "$UNPACK_UNSAFE_CONTEXT"
         if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
             echo "Session-Linked Context:"
             echo "  $CONTEXT_RESTORE_NEW item(s) to restore, $CONTEXT_RESTORE_KEPT already present (kept)"
@@ -3058,12 +3228,14 @@ show_preview_unpack() {
         fi
         if [[ ${#LEGACY_RESTORE[@]} -gt 0 ]]; then
             echo "Legacy Per-Project Directories to restore (in $CLAUDE_DIR):"
-            local rel slash
+            local rel slash ed_sub ed_entry
             for rel in "${LEGACY_RESTORE[@]}"; do
                 # A trailing slash only for directories (a legacy entry
                 # such as debug/<encoded> can be a regular file)
                 slash=""
-                if [[ -d "$TEMP_DIR/extra-dirs/${rel%%/*}/$OLD_ENCODED" ]]; then
+                ed_sub=$(exact_child_path "$ed_root" "${rel%%/*}" 2>/dev/null || true)
+                ed_entry=$(exact_child_path "$ed_sub" "$OLD_ENCODED" 2>/dev/null || true)
+                if [[ -n "$ed_entry" && -d "$ed_entry" ]]; then
                     slash="/"
                 fi
                 echo "  $rel$slash"
@@ -3083,6 +3255,7 @@ show_preview_unpack() {
     if [[ "$DRY_RUN" == true ]]; then
         rm -rf "$TEMP_DIR"
         TEMP_DIR=""
+        UNPACK_PREPARED=false
     fi
 }
 
@@ -3389,24 +3562,20 @@ execute_unpack() {
     echo "Starting unpack..."
     echo ""
 
-    # Step 1: Extract archive (the preview already extracted it in full)
+    # Step 1: Reuse the private immutable snapshot prepared before preview
     log_info "Extracting archive..."
-    if [[ -z "$TEMP_DIR" || ! -d "$TEMP_DIR" ]]; then
-        TEMP_DIR=$(mktemp -d)
-        log_verbose "Created temp directory: $TEMP_DIR"
-        if ! archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"; then
-            log_error "Failed to extract archive: $ARCHIVE_PATH"
-            exit 1
-        fi
+    if [[ "$UNPACK_PREPARED" != true || -z "$TEMP_DIR" || ! -d "$TEMP_DIR" ]]; then
+        prepare_unpack_snapshot
     fi
     log_success "Extracted archive"
 
     # Step 2: Read manifest for original path
-    local original_path=""
-    if [[ -f "$TEMP_DIR/manifest.json" ]]; then
+    local original_path="" manifest_path="" project_dir="" sessions_dir="" sc_root="" ed_root="" history_src=""
+    manifest_path=$(exact_child_path "$TEMP_DIR" "manifest.json" 2>/dev/null || true)
+    if [[ -n "$manifest_path" && -f "$manifest_path" ]]; then
         # Handle both "key":"value" and "key": "value" formats
-        original_path=$(manifest_value original_path "$TEMP_DIR/manifest.json")
-        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$TEMP_DIR/manifest.json" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
+        original_path=$(manifest_value original_path "$manifest_path")
+        OLD_ENCODED=$(grep -o '"encoded_path"[[:space:]]*:[[:space:]]*"[^"]*"' "$manifest_path" | sed 's/"encoded_path"[[:space:]]*:[[:space:]]*"//;s/"$//')
     fi
     log_verbose "Original path from manifest: $original_path"
     log_verbose "Original encoded path: $OLD_ENCODED"
@@ -3421,14 +3590,20 @@ execute_unpack() {
         rm -rf "$DEST_ABS"
     fi
 
-    # Step 5: Copy project folder to destination
+    # Step 5: Copy project folder to destination (creating parents only now)
+    if [[ "$NEED_CREATE_PARENTS" == true ]]; then
+        mkdir -p "$(path_dirname "$DEST_ABS")"
+        log_verbose "Created parent directories: $(path_dirname "$DEST_ABS")"
+    fi
+    project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
     log_info "Copying project to destination..."
-    cp -R "$TEMP_DIR/project" "$DEST_ABS"
+    cp -R "${project_dir:-$TEMP_DIR/project}" "$DEST_ABS"
     PROJECT_FOLDER_MOVED=true
     log_success "Copied project to: $DEST_ABS"
 
     # Step 6: Copy sessions with new encoded path
-    if [[ -d "$TEMP_DIR/sessions" ]] && [[ -n "$(ls -A "$TEMP_DIR/sessions" 2>/dev/null)" ]]; then
+    sessions_dir=$(exact_child_path "$TEMP_DIR" "sessions" 2>/dev/null || true)
+    if [[ -n "$sessions_dir" && -d "$sessions_dir" && ! -L "$sessions_dir" ]] && [[ -n "$(ls -A "$sessions_dir" 2>/dev/null)" ]]; then
         # Remove existing session folder if force
         if [[ -d "$PROJECTS_DIR/$NEW_ENCODED" && "$FORCE" == true ]]; then
             rm -rf "$PROJECTS_DIR/$NEW_ENCODED"
@@ -3437,7 +3612,7 @@ execute_unpack() {
         log_info "Copying session folder..."
         mkdir -p "$PROJECTS_DIR/$NEW_ENCODED"
         HISTORY_FOLDER_MOVED=true
-        cp -R "$TEMP_DIR/sessions/." "$PROJECTS_DIR/$NEW_ENCODED/"
+        cp -R "$sessions_dir/." "$PROJECTS_DIR/$NEW_ENCODED/"
 
         if [[ -n "$original_path" ]]; then
             rewrite_paths_in_session_jsonls "$original_path" "$DEST_ABS"
@@ -3445,22 +3620,13 @@ execute_unpack() {
         log_success "Copied session folder"
     fi
 
-    # Step 6b: Restore session-linked context and legacy entries. Session
-    # IDs do not change, so restored context is linked again; existing
-    # entries are kept.
-    if [[ -e "$TEMP_DIR/session-context" || -L "$TEMP_DIR/session-context" || \
-        -e "$TEMP_DIR/extra-dirs" || -L "$TEMP_DIR/extra-dirs" ]]; then
+    # Step 6b: Restore session-linked context and legacy entries using the
+    # exact IDs and refusals cached from the immutable snapshot.
+    sc_root=$(exact_child_path "$TEMP_DIR" "session-context" 2>/dev/null || true)
+    ed_root=$(exact_child_path "$TEMP_DIR" "extra-dirs" 2>/dev/null || true)
+    if [[ -n "$sc_root" || -n "$ed_root" ]]; then
         log_info "Restoring session-linked context..."
-        # Same membership and refusals as the preview: regular transcript
-        # members of the archive (no hard link records) that were extracted
-        # as regular files (session_ids_in), and no link or special record
-        # in a restored entry (archive_unsafe_context_entries)
-        local archive_ids unsafe
-        archive_ids=$(LC_ALL=C comm -12 \
-            <(archive_session_ids | LC_ALL=C sort -u) \
-            <(session_ids_in "$TEMP_DIR/sessions" | LC_ALL=C sort -u))
-        unsafe=$(archive_unsafe_context_entries)
-        restore_archived_context "$TEMP_DIR" true "$archive_ids" "$unsafe"
+        restore_archived_context "$TEMP_DIR" true "$UNPACK_ARCHIVE_IDS" "$UNPACK_UNSAFE_CONTEXT"
         log_success "Restored $CONTEXT_RESTORE_NEW session-linked context item(s) and ${#LEGACY_RESTORE[@]} legacy context entr(ies)"
         if [[ $CONTEXT_RESTORE_KEPT -gt 0 ]]; then
             log_warn "Kept $CONTEXT_RESTORE_KEPT existing session-linked context item(s)"
@@ -3468,16 +3634,17 @@ execute_unpack() {
     fi
 
     # Step 7: Append history entries with updated paths
-    if [[ -f "$TEMP_DIR/history-entries.jsonl" ]] && [[ -s "$TEMP_DIR/history-entries.jsonl" ]]; then
+    history_src=$(exact_child_path "$TEMP_DIR" "history-entries.jsonl" 2>/dev/null || true)
+    if [[ -n "$history_src" && -f "$history_src" && -s "$history_src" ]]; then
         log_info "Appending history entries..."
 
         # Rewrite project keys in the extracted history index before appending.
         if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
-            update_history_paths "$original_path" "$DEST_ABS" "$TEMP_DIR/history-entries.jsonl"
+            update_history_paths "$original_path" "$DEST_ABS" "$history_src"
         fi
 
         # Append to history file
-        cat "$TEMP_DIR/history-entries.jsonl" >> "$HISTORY_FILE"
+        cat "$history_src" >> "$HISTORY_FILE"
         HISTORY_MODIFIED=true
         log_success "Appended history entries"
     fi
@@ -3485,6 +3652,7 @@ execute_unpack() {
     # Clean up temp directory
     rm -rf "$TEMP_DIR"
     TEMP_DIR=""
+    UNPACK_PREPARED=false
 
     echo ""
     log_success "Unpack complete!"

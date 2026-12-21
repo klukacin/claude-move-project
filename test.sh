@@ -4895,6 +4895,252 @@ test_context_unpack_dot_prefixed_context() {
     done
 }
 
+# QA v6 P2-1: validate, preview, confirmation and execute must all bind to
+# one immutable snapshot (swapping the archive path after preview cannot mix
+# preview bytes with another archive's link metadata), and --force must refuse
+# an archive located inside a directory it would delete.
+test_context_unpack_immutable_snapshot_and_archive_in_dest() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/archive.claudepack" a2="$TEST_DIR/other.claudepack"
+    local in_fifo="$TEST_DIR/in.fifo" out_fifo="$TEST_DIR/out.fifo"
+    local pid swapped line output status before
+
+    # Sub-case A: swap regular-context archive over hard-linked archive at preview
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo marker > "$st/project/marker"
+    mkdir -p "$st/session-context/debug"
+    if ! ln "$st/project/marker" "$st/session-context/debug/$CTX_A.txt" 2>/dev/null; then
+        log_skip "Hard links are unavailable, skipping"
+        return 0
+    fi
+    write_archive "$st" "$archive" "$old"
+    if ! (cd "$TEST_DIR" && LC_ALL=C tar -tvzf archive.claudepack) | grep -q "^h.* session-context/debug/$CTX_A\.txt link to project/marker\$"; then
+        log_skip "tar did not store a hard link record, skipping"
+        return 0
+    fi
+    rm -f "$st/session-context/debug/$CTX_A.txt"
+    echo low > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$a2" "$old"
+
+    mkfifo "$in_fifo" "$out_fifo" || return 1
+    exec 3<>"$in_fifo"
+    "$SCRIPT" --unpack "$archive" "$new" < "$in_fifo" > "$out_fifo" 2>&1 &
+    pid=$!
+    swapped=false
+    output=""
+    status=0
+    while IFS= read -r line; do
+        output="${output}${line}"$'\n'
+        if [[ "$swapped" == false && "$line" == *"Backup will be created at:"* ]]; then
+            mv -f "$a2" "$archive" || { kill "$pid" 2>/dev/null || true; exec 3>&-; return 1; }
+            swapped=true
+            printf 'y\n' >&3
+        fi
+    done < "$out_fifo"
+    exec 3>&-
+    wait "$pid" || status=$?
+    rm -f "$in_fifo" "$out_fifo"
+    assert_eq "$swapped" true "[swap] Preview should reach the backup line before confirmation" || return 1
+    assert_eq "$status" 0 "[swap] Unpack should complete using its snapshot" || { printf '%s\n' "$output"; return 1; }
+    assert_output_has "$output" "Not restoring archive entry that is or contains a link or special file: session-context/debug/$CTX_A.txt" \
+        "[swap] Preview and execute should both refuse the hard link from the snapshot" || return 1
+    assert_output_has "$output" "Restored 0 session-linked context item(s)" \
+        "[swap] Execute must not restore context from the swapped archive listing" || return 1
+    assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+        "[swap] Refused hard link bytes must never be written" || return 1
+
+    # Sub-case B: archive living inside destination removed by --force
+    reset_unpack_fixture
+    mkdir -p "$TEST_DIR/work/new"
+    echo keep > "$TEST_DIR/work/new/keep.txt"
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/session-context/debug"
+    echo low > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$TEST_DIR/work/new/archive.claudepack" "$old"
+    before=$(snapshot_tree "$TEST_DIR")
+    status=0
+    output=$("$SCRIPT" --unpack "$TEST_DIR/work/new/archive.claudepack" "$TEST_DIR/work/new" -f 2>&1) || status=$?
+    if [[ "$status" -ne 1 ]]; then
+        printf '%s\n' "$output"
+        echo "  Assertion failed: [in-dest] --force unpack of archive inside destination should exit 1, got $status"
+        return 1
+    fi
+    assert_output_has "$output" "--force" "[in-dest] Refusal should explain the --force conflict" || return 1
+    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+        "[in-dest] Refused unpack must leave destination and archive intact" || return 1
+}
+
+# QA v6 P2-2: APFS folds U+017F (LATIN SMALL LETTER LONG S) onto ASCII "s".
+# Hard links under "ſession-context/", "session-context/taſks/" or
+# "ſessions/" must never claim context on APFS, and must not corrupt the
+# lowercase regular transcript.
+test_context_unpack_unicode_long_s_aliases() {
+    local long_s old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" variant output before status verbose new_enc
+    long_s=$(printf '\305\277')
+    new_enc=$(encode_path "$new")
+
+    for variant in root-ctx sub-tasks dup-sessions; do
+        reset_unpack_fixture
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        echo marker > "$st/project/marker"
+        write_manifest "$st" "$old"
+        case "$variant" in
+            root-ctx)
+                mkdir -p "$st/${long_s}ession-context/debug"
+                if ! ln "$st/project/marker" "$st/${long_s}ession-context/debug/$CTX_A.txt" 2>/dev/null; then
+                    log_skip "Hard links are unavailable, skipping"
+                    return 0
+                fi
+                stage_tar -cf manifest.json project sessions history-entries.jsonl "${long_s}ession-context" || return 1
+                ;;
+            sub-tasks)
+                mkdir -p "$st/session-context/ta${long_s}ks/$CTX_A"
+                if ! ln "$st/project/marker" "$st/session-context/ta${long_s}ks/$CTX_A/sub" 2>/dev/null; then
+                    log_skip "Hard links are unavailable, skipping"
+                    return 0
+                fi
+                stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+                ;;
+            dup-sessions)
+                mkdir -p "$st/session-context/debug"
+                echo low > "$st/session-context/debug/$CTX_A.txt"
+                stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+                rm -rf "$st/sessions"
+                mkdir "$st/${long_s}essions"
+                if ! ln "$st/project/marker" "$st/${long_s}essions/$CTX_A.jsonl" 2>/dev/null; then
+                    log_skip "Hard links are unavailable, skipping"
+                    return 0
+                fi
+                stage_tar -rf project/marker "${long_s}essions/$CTX_A.jsonl" || return 1
+                ;;
+        esac
+        finish_fixture_archive || return 1
+        verbose=$(cd "$TEST_DIR" && LC_ALL=C tar -tvzf fixture.claudepack)
+        if ! grep -q '^h.* link to project/marker$' <<< "$verbose"; then
+            log_skip "tar did not store a hard link record, skipping"
+            return 0
+        fi
+
+        if [[ "$variant" == dup-sessions ]]; then
+            if fs_is_case_insensitive; then
+                before=$(snapshot_tree "$TEST_DIR")
+                for mode in --dry-run -f; do
+                    status=0
+                    output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+                    if [[ "$status" -ne 1 ]]; then
+                        printf '%s\n' "$output"
+                        echo "  Assertion failed: [$variant $mode] expected exit 1 on case-insensitive FS, got $status"
+                        return 1
+                    fi
+                    assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                        "[$variant $mode] Refused unpack must not change anything" || return 1
+                    assert_not_exists "$TEST_DIR/work/deep" \
+                        "[$variant $mode] --parents must not create parents on refusal" || return 1
+                done
+            else
+                output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' \
+                    "[$variant] Linux must keep the lowercase regular transcript" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" low \
+                    "[$variant] Linux must restore the lowercase session debug log" || return 1
+            fi
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+            assert_not_exists "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" \
+                "[$variant] Aliased hard-linked debug entry must not be restored" || return 1
+            assert_not_exists "$MOCK_CLAUDE_DIR/tasks/$CTX_A" \
+                "[$variant] Aliased hard-linked tasks entry must not be restored" || return 1
+        fi
+    done
+}
+
+# QA v6 P2-3: NFC (U+00E9) and NFD (e + U+0301) filenames inside valid
+# session context are distinct on Linux but collapse onto one entry on APFS.
+test_context_unpack_unicode_nfc_nfd_collision() {
+    local nfc nfd old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" output before status mode
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/session-context/file-history/$CTX_A"
+    echo one > "$st/session-context/file-history/$CTX_A/$nfc"
+    write_manifest "$st" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl session-context || return 1
+    rm -f "$st/session-context/file-history/$CTX_A/$nfc"
+    echo two > "$st/session-context/file-history/$CTX_A/$nfd"
+    stage_tar -rf "session-context/file-history/$CTX_A/$nfd" || return 1
+    finish_fixture_archive || return 1
+
+    if fs_is_case_insensitive; then
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [nfc/nfd $mode] expected exit 1 on APFS, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                "[nfc/nfd $mode] Refusal should report nothing changed" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[nfc/nfd $mode] Refused unpack must leave everything intact" || return 1
+            assert_not_exists "$TEST_DIR/work/deep" \
+                "[nfc/nfd $mode] --parents must not create parents on refusal" || return 1
+        done
+    else
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p --dry-run 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_output_has "$output" "1 item(s) to restore" "[nfc/nfd] Preview should count the context directory" || return 1
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc" 2>/dev/null)" one \
+            "[nfc/nfd] Linux should restore the NFC file intact" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd" 2>/dev/null)" two \
+            "[nfc/nfd] Linux should restore the NFD file intact" || return 1
+    fi
+}
+
+# QA v6 P3: on a case-sensitive filesystem, two hard-linked entries named
+# "a" and "A" satisfy -ef, so dir_is_case_insensitive must skip them when
+# both spellings exist in readdir instead of falsely triggering refusal.
+test_dir_is_case_insensitive_ignores_hardlinks() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/restored" up
+    local archive="$TEST_DIR/fixture.claudepack" status=0 output new_enc
+    if fs_is_case_insensitive; then
+        log_skip "Requires a case-sensitive filesystem"
+        return 0
+    fi
+    reset_unpack_fixture
+    printf 'data\n' > "$MOCK_CLAUDE_DIR/projects/a"
+    ln "$MOCK_CLAUDE_DIR/projects/a" "$MOCK_CLAUDE_DIR/projects/A" || return 1
+    clamp_helper dir_is_case_insensitive "$MOCK_CLAUDE_DIR/projects" || status=$?
+    assert_eq "$status" 1 "Hard-linked a/A pair must not be misread as case-insensitive" || return 1
+
+    up=$(printf '%s\n' "$CTX_A" | tr 'a-z' 'A-Z')
+    new_enc=$(encode_path "$new")
+    stage_minimal_archive "$TEST_DIR/stage" "$old"
+    printf '{"lower":true}\n' > "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+    write_manifest "$TEST_DIR/stage" "$old"
+    stage_tar -cf manifest.json project sessions history-entries.jsonl || return 1
+    rm "$TEST_DIR/stage/sessions/$CTX_A.jsonl"
+    printf '{"upper":true}\n' > "$TEST_DIR/stage/sessions/$up.jsonl"
+    stage_tar -rf "sessions/$up.jsonl" || return 1
+    finish_fixture_archive || return 1
+
+    output=$("$SCRIPT" --unpack "$archive" "$new" -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A.jsonl" 2>/dev/null)" '{"lower":true}' \
+        "Both transcripts should restore despite hard-linked projects/a and projects/A" || return 1
+    assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$up.jsonl" 2>/dev/null)" '{"upper":true}' \
+        "Both transcripts should restore despite hard-linked projects/a and projects/A" || return 1
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -5110,6 +5356,11 @@ main() {
         test_context_unpack_case_variant_context_hardlink
         test_context_unpack_dot_prefixed_context
         test_dir_is_case_insensitive_read_only
+        # QA v6 regressions (issue #5)
+        test_context_unpack_immutable_snapshot_and_archive_in_dest
+        test_context_unpack_unicode_long_s_aliases
+        test_context_unpack_unicode_nfc_nfd_collision
+        test_dir_is_case_insensitive_ignores_hardlinks
     )
 
     # Run specific test or all tests

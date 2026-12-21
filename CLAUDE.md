@@ -148,40 +148,46 @@ commits each fix before the next, so rollback covers only the fix in progress.
   history folder (`session_id_shared`, every direct child including `..*`).
   `--pack` stores `session-context/` and `extra-dirs/`, and `validate_pack`
   already drops entries that contain a symlink. `--unpack`:
-  - `validate_unpack` runs `check_archive_case_collisions` before
-    `--parents` creates anything: when the extraction filesystem (a
-    `mktemp -d` probe) or the destination (`dir_is_case_insensitive` on
-    `$PROJECTS_DIR`/`$CLAUDE_DIR`, read-only: an existing entry or the
-    directory's own name looked up with its ASCII case toggled, `-ef`) is
-    case-insensitive, one `LC_ALL=C awk` pass over the normalized
-    `tar -tz` names refuses (exit 1, nothing changed) two different
-    spellings of one ASCII-case-folded `sessions/`, `session-context/` or
-    `extra-dirs/` path or directory prefix. Canonical lowercase root and
-    known context subdirectory names are pre-seeded so capitalized members
-    such as `Session-Context/` are refused even without a lowercase twin.
-    Identical spellings pass.
-  - `show_preview_unpack` extracts the whole archive into `TEMP_DIR` (a
-    failed extraction exits 1); a dry run removes it, a real unpack reuses
-    it in `execute_unpack`. Both run `restore_archived_context` on the same
-    tree with the same condition (`session-context` or `extra-dirs`
-    exists), IDs and refusals.
-  - `archive_paired_records` pairs each exact name of `LC_ALL=C tar -tz`
-    line for line with the type (first mode character) of `tar -tvz`,
-    never parsing owner, date or link columns, normalizes `./`, `//`,
-    `/./` and a trailing `/`, and fails on a line-count or mode mismatch.
-    `archive_session_ids` keeps regular `sessions/<id>.jsonl` records
-    without any non-regular record of that name (none on failure); the
-    preview and the restore intersect them with the extracted regular
-    files from `session_ids_in`. `archive_unsafe_context_entries` lists
-    the context entries (up to three path components) with a record that
-    is neither regular nor a directory (both trees on failure).
-  - `restore_archived_context` refuses symlinked or non-directory top-level
-    members, restores only known entries of archived sessions, refuses
-    symlinks and then the unsafe entries, matches `extra-dirs/<dir>/<OLD_ENCODED>`
-    by exact basename (ignoring case-variant names on case-insensitive
-    filesystems), keeps existing entries and
-    records created ones in `UNPACK_CREATED` and created context parents
-    in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
+  - `validate_unpack` calls `prepare_unpack_snapshot` before any write
+    (and defers `--parents` `mkdir -p` until `execute_unpack`, also
+    refusing an archive inside a `--force` destination or session folder).
+    It copies `ARCHIVE_PATH` to a private snapshot, validates
+    `manifest.json`, runs `check_archive_case_collisions` (when the
+    extraction or destination filesystem is case-insensitive, per
+    `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
+    present in `readdir`; canonical lowercase root and known context
+    subdirectory names are pre-seeded), reads `tar -tz`/`tar -tvz` once,
+    rejects duplicate regular records under `session-context/` or
+    `extra-dirs/` (catching PAX NFC/NFD collapse on bsdtar), extracts
+    once into `TEMP_DIR`, checks that extracted entries outside
+    `project/` do not collapse below the unique normalized archive count
+    (catching APFS Unicode aliases such as U+017F `ſ` and USTAR/GNU NFC
+    vs NFD collisions), caches `UNPACK_ARCHIVE_IDS` and
+    `UNPACK_UNSAFE_CONTEXT`, and removes the snapshot.
+  - `show_preview_unpack` and `execute_unpack` reuse `TEMP_DIR`,
+    `UNPACK_ARCHIVE_IDS` and `UNPACK_UNSAFE_CONTEXT` without re-reading
+    `ARCHIVE_PATH`, looking up canonical archive paths (`manifest.json`,
+    `project`, `sessions`, `session-context`, `extra-dirs`,
+    `history-entries.jsonl`) with `exact_child_path`. A dry run removes
+    `TEMP_DIR`; a real unpack cleans it up on exit or failure.
+  - `_pair_archive_listings` / `archive_paired_records` pair each exact
+    name of `LC_ALL=C tar -tz` line for line with the type (first mode
+    character) of `tar -tvz`, never parsing owner, date or link columns,
+    normalize `./`, `//`, `/./` and a trailing `/`, and fail on a
+    line-count or mode mismatch. `_session_ids_from_pairs` /
+    `archive_session_ids` keep regular `sessions/<id>.jsonl` records
+    without any non-regular record of that name (none on failure),
+    intersected with `session_ids_in`. `_unsafe_context_from_pairs` /
+    `archive_unsafe_context_entries` list context entries (up to three
+    path components) with a record that is neither regular nor a
+    directory (both trees on failure).
+  - `restore_archived_context` uses `exact_child_path` for top-level
+    roots, context subdirectories and `extra-dirs/<dir>/<OLD_ENCODED>`,
+    refuses symlinked or non-directory top-level members, restores only
+    known entries of archived sessions, refuses symlinks and then the
+    unsafe entries, keeps existing entries and records created ones in
+    `UNPACK_CREATED` and created context parents in
+    `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
 - Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
   involved. Never touch `~/.claude.json`.
 
