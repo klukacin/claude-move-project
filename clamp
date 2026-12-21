@@ -1682,12 +1682,15 @@ mkdir_tracked_parent() {
 # Restore session-linked context and legacy entries from an archive
 # extracted to $1. Only $2 = true writes; otherwise this counts what would
 # happen (dry run). $3 lists the archive's session IDs: only entries of
-# those sessions in known context directories are restored. Symlinks,
-# entries that contain a symlink and symlinked target directories are
-# refused, and an existing entry is always kept, never overwritten.
+# those sessions in known context directories are restored. $4 lists the
+# entries with a non-regular, non-directory archive record at or under
+# them (archive_unsafe_context_entries): they are refused like symlinks,
+# entries that contain a symlink and symlinked target directories. An
+# existing entry is always kept, never overwritten.
 restore_archived_context() {
-    local root="$1" apply="$2" ids="$3"
+    local root="$1" apply="$2" ids="$3" unsafe="${4:-}"
     local sub dir base entry name id target extra top
+    local special="Not restoring archive entry that is or contains a link or special file"
     local restore_context=true restore_legacy=true
     CONTEXT_RESTORE_NEW=0
     CONTEXT_RESTORE_KEPT=0
@@ -1703,12 +1706,23 @@ restore_archived_context() {
             else
                 restore_legacy=false
             fi
+        elif _list_has "$unsafe" "$top"; then
+            log_warn "$special: $top"
+            if [[ "$top" == session-context ]]; then
+                restore_context=false
+            else
+                restore_legacy=false
+            fi
         fi
     done
     for sub in "${SESSION_CONTEXT_DIRS[@]}"; do
         [[ "$restore_context" == true ]] || break
         dir="$root/session-context/$sub"
         [[ -d "$dir" && ! -L "$dir" ]] || continue
+        if _list_has "$unsafe" "session-context/$sub"; then
+            log_warn "$special: session-context/$sub"
+            continue
+        fi
         base="$CLAUDE_DIR/$sub"
         if [[ -L "$base" ]] || [[ -e "$base" && ! -d "$base" ]]; then
             log_warn "Context directory is a symlink or not a directory, not restoring into it: $base"
@@ -1724,6 +1738,10 @@ restore_archived_context() {
             fi
             if contains_symlink "$entry"; then
                 log_warn "Not restoring archive entry that is or contains a symlink: session-context/$sub/$name"
+                continue
+            fi
+            if _list_has "$unsafe" "session-context/$sub/$name"; then
+                log_warn "$special: session-context/$sub/$name"
                 continue
             fi
             target="$base/$name"
@@ -1752,6 +1770,10 @@ restore_archived_context() {
         target="$base/$NEW_ENCODED"
         if contains_symlink "$entry"; then
             log_warn "Not restoring archive entry that is or contains a symlink: extra-dirs/$extra/$OLD_ENCODED"
+            continue
+        fi
+        if _list_has "$unsafe" "extra-dirs/$extra" || _list_has "$unsafe" "extra-dirs/$extra/$OLD_ENCODED"; then
+            log_warn "$special: extra-dirs/$extra/$OLD_ENCODED"
             continue
         fi
         if [[ -L "$base" ]] || [[ -e "$base" && ! -d "$base" ]]; then
@@ -2450,6 +2472,103 @@ archive_tar() {
     esac
 }
 
+# Succeed if directory $1 lies on a case-insensitive filesystem. With $2 =
+# probe, $1 must be a writable directory of our own: a marker file is
+# created, looked up with its case changed and removed. Otherwise nothing
+# is written: the nearest existing directory is used, and one of its
+# entries with an ASCII letter (or else its own name) is looked up with
+# the ASCII case of every letter toggled; the two names must be one file
+# (-ef), and neither may be a symlink.
+dir_is_case_insensitive() {
+    local dir="$1" mode="${2:-}" cur parent entry name toggled result=1
+    if [[ "$mode" == probe ]]; then
+        : > "$dir/.clamp-ci-a" || return 1
+        if [[ -e "$dir/.clamp-ci-A" && "$dir/.clamp-ci-a" -ef "$dir/.clamp-ci-A" ]]; then
+            result=0
+        fi
+        rm -f "$dir/.clamp-ci-a"
+        return $result
+    fi
+    cur="$dir"
+    while [[ ! -d "$cur" ]]; do
+        parent=$(path_dirname "$cur")
+        [[ -n "$parent" && "$parent" != "$cur" ]] || return 1
+        cur="$parent"
+    done
+    for entry in "$cur"/* "$cur"/.[!.]*; do
+        [[ -e "$entry" && ! -L "$entry" ]] || continue
+        name="${entry##*/}"
+        [[ "$name" == *[A-Za-z]* ]] || continue
+        toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
+        [[ -e "$cur/$toggled" && ! -L "$cur/$toggled" && "$entry" -ef "$cur/$toggled" ]]
+        return
+    done
+    name="${cur##*/}"
+    parent=$(path_dirname "$cur")
+    if [[ -n "$name" && "$name" == *[A-Za-z]* && ! -L "$cur" && "$parent" != "$cur" ]]; then
+        toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
+        toggled="${parent%/}/$toggled"
+        [[ -e "$toggled" && ! -L "$toggled" && "$cur" -ef "$toggled" ]]
+        return
+    fi
+    return 1
+}
+
+# Refuse, before anything is written, an archive whose sessions/,
+# session-context/ or extra-dirs/ members collide when extracted or copied
+# to a case-insensitive filesystem (a pack made on a case-sensitive one may
+# hold sessions/<id>.jsonl and sessions/<ID>.jsonl, or a hard link
+# Sessions/<id>.jsonl beside the regular sessions/<id>.jsonl). Every member
+# path and each of its directory prefixes is compared, ASCII case folded,
+# after normalizing "./", "//", "/./", a leading "/" and a trailing "/";
+# identical spellings never collide. Nothing is checked when both the
+# extraction and the destination filesystem are case-sensitive.
+check_archive_case_collisions() {
+    local probe insensitive=false collision p1 p2 cr=$'\r'
+    probe=$(mktemp -d)
+    if dir_is_case_insensitive "$probe" probe; then
+        insensitive=true
+    fi
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ "$insensitive" == false ]] && \
+        { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
+        insensitive=true
+    fi
+    [[ "$insensitive" == true ]] || return 0
+
+    # Only the plain listing (exact member names) is needed. awk reads to
+    # the end, so no writer is killed by SIGPIPE under pipefail.
+    collision=$({ LC_ALL=C archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null || true; } | \
+        LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
+            -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' | \
+        LC_ALL=C awk '
+            found { next }
+            {
+                n = split($0, part, "/")
+                if (n == 0) next
+                top = tolower(part[1])
+                if (top != "sessions" && top != "session-context" && top != "extra-dirs") next
+                pref = ""
+                for (i = 1; i <= n; i++) {
+                    pref = (i == 1) ? part[1] : pref "/" part[i]
+                    lo = tolower(pref)
+                    if ((lo in seen) && seen[lo] != pref) {
+                        found = 1
+                        first = seen[lo]
+                        second = pref
+                        next
+                    }
+                    seen[lo] = pref
+                }
+            }
+            END { if (found) { print first; print second } }') || true
+    [[ -n "$collision" ]] || return 0
+    { IFS= read -r p1; IFS= read -r p2; } <<< "$collision"
+    log_error "Archive contains paths that collide on a case-insensitive filesystem: $p1 and $p2"
+    log_error "Refusing to unpack: nothing was changed"
+    exit 1
+}
+
 # Validate inputs for unpack operation
 validate_unpack() {
     # Validate archive exists and is readable
@@ -2463,6 +2582,9 @@ validate_unpack() {
         log_error "Invalid archive: missing manifest.json or not a valid .claudepack file"
         exit 1
     fi
+
+    # Before --parents creates anything
+    check_archive_case_collisions
 
     # Resolve destination path
     local dest_parent
@@ -2775,38 +2897,65 @@ manifest_value() {
         sed -e "s/^\"$key\"[[:space:]]*:[[:space:]]*\"//" -e 's/"$//' | json_unescape_stream || true
 }
 
+# Print "<type> <path>" for every record of the archive, in archive order:
+# <type> is the first character of the record's mode in the verbose
+# listing (tar -tvz: "-" regular, "d" directory, "h" hard link, "l"
+# symlink, ...) and <path> its exact member name from the plain listing
+# (tar -tz), paired line for line, with a CR line end (Windows) stripped
+# and "//", "/./", a leading "./", a trailing "/." and a trailing "/"
+# normalized. No later verbose column is parsed, so owner names with
+# spaces, date formats and link annotations do not matter. Fails (and
+# prints nothing) unless both listings succeed with the same number of
+# lines and every verbose line starts with a mode.
+archive_paired_records() {
+    local names types cr=$'\r'
+    local mode_re='^[a-zA-Z?-][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]'
+    names=$(LC_ALL=C archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null) || return 1
+    types=$(LC_ALL=C archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null) || return 1
+    [[ -n "$names" ]] || return 1
+    [[ "$(wc -l <<< "$names")" -eq "$(wc -l <<< "$types")" ]] || return 1
+    if LC_ALL=C grep -vqE "$mode_re" <<< "$types"; then
+        return 1
+    fi
+    LC_ALL=C paste -d ' ' <(LC_ALL=C cut -c1 <<< "$types") <(LC_ALL=C sed "s/$cr\$//" <<< "$names") | \
+        LC_ALL=C sed -E -e 's|^(.) |\1 /|' -e 's|//+|/|g' \
+            -e ':a' -e 's|/\./|/|' -e 'ta' -e 's|^(.) /(\./)*|\1 |' -e 's|/\.$||' -e 's|/$||'
+}
+
 # Print the session IDs of the regular <id>.jsonl transcripts in the
 # archive's sessions/ member, sorted and unique. Only a regular file is a
-# transcript. The plain listing (tar -tz) gives the exact member names and
-# the verbose listing (tar -tvz), line for line, the type of each record:
-# the first character of its mode. No later column is parsed, so owner
-# names with spaces, date formats and link annotations do not matter. Both
-# listings must succeed with the same number of lines and every verbose
-# line must start with a mode, or no ID is printed. An ID qualifies if a
-# regular record named exactly "[./]sessions/<id>.jsonl" exists and no
-# other record (hard link, symlink, directory, ...) has that name once
-# "./", "//", "/./" and a trailing "/" are normalized; a member such as
+# transcript. Records come from archive_paired_records; if its listings
+# do not validate, no ID is printed. An ID qualifies if a regular record
+# sessions/<id>.jsonl exists and no other record (hard link, symlink,
+# directory, ...) has that normalized name; a member such as
 # "sessions/<id>.jsonl copy/" has another name. The unpack preview and the
 # restore both use this policy, so they agree on what is restored.
 archive_session_ids() {
-    local names types pairs regular special cr=$'\r'
-    local mode_re='^[a-zA-Z?-][r-][w-][xsStT-][r-][w-][xsStT-][r-][w-][xsStT-]'
-    names=$(LC_ALL=C archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null) || return 0
-    types=$(LC_ALL=C archive_tar -tvzf "$ARCHIVE_PATH" 2>/dev/null) || return 0
-    [[ -n "$names" ]] || return 0
-    [[ "$(wc -l <<< "$names")" -eq "$(wc -l <<< "$types")" ]] || return 0
-    if LC_ALL=C grep -vqE "$mode_re" <<< "$types"; then
-        return 0
-    fi
-    # "<type> <name>" per record, CR line ends (Windows) stripped
-    pairs=$(LC_ALL=C paste -d ' ' <(LC_ALL=C cut -c1 <<< "$types") <(LC_ALL=C sed "s/$cr\$//" <<< "$names"))
-    regular=$(LC_ALL=C sed -nE 's|^- (\./)*sessions/([^/]+)\.jsonl$|\2|p' <<< "$pairs" | LC_ALL=C sort -u)
-    special=$(LC_ALL=C sed -nE -e '/^- /d' -e 's|^. ||' -e 's|//+|/|g' \
-        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's|^(\./)+||' -e 's|/\.$||' -e 's|/$||' \
-        -e 's|^sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
+    local pairs regular special
+    pairs=$(archive_paired_records) || return 0
+    regular=$(LC_ALL=C sed -nE 's|^- sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
+    special=$(LC_ALL=C sed -nE -e '/^- /d' -e 's|^. sessions/([^/]+)\.jsonl$|\1|p' <<< "$pairs" | LC_ALL=C sort -u)
     LC_ALL=C comm -23 <(printf '%s\n' "$regular") <(printf '%s\n' "$special") | while IFS= read -r id; do
         if [[ -n "$id" ]] && valid_context_name "$id"; then printf '%s\n' "$id"; fi
     done
+}
+
+# Print the session-context/ and extra-dirs/ entries that must not be
+# restored because a record at or under them is neither a regular file nor
+# a directory (a hard link, symlink, FIFO or device), sorted and unique.
+# An entry is named by at most three path components: "session-context",
+# "session-context/<dir>", "session-context/<dir>/<entry>", "extra-dirs",
+# "extra-dirs/<dir>" or "extra-dirs/<dir>/<encoded>". When the listings do
+# not validate (archive_paired_records), both trees are printed, so
+# nothing of them is restored. Preview and restore share this list.
+archive_unsafe_context_entries() {
+    local pairs
+    if ! pairs=$(archive_paired_records); then
+        printf '%s\n' session-context extra-dirs
+        return 0
+    fi
+    LC_ALL=C sed -nE -e '/^[-d] /d' \
+        -e 's#^. ((session-context|extra-dirs)(/[^/]+)?(/[^/]+)?)(/.*)?$#\1#p' <<< "$pairs" | LC_ALL=C sort -u
 }
 
 # Show preview for unpack operation
@@ -2819,9 +2968,14 @@ show_preview_unpack() {
     fi
     echo ""
 
-    # Extract and show manifest info
+    # Extract the whole archive once. The preview reads exactly what the
+    # restore copies (a selective extraction misses "./"-prefixed members
+    # on GNU tar and hard links to other members); a real unpack reuses it.
     TEMP_DIR=$(mktemp -d)
-    archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" manifest.json 2>/dev/null || true
+    if ! archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"; then
+        log_error "Failed to extract archive: $ARCHIVE_PATH"
+        exit 1
+    fi
 
     local original_path=""
     local pack_date=""
@@ -2864,21 +3018,15 @@ show_preview_unpack() {
     fi
 
     # Session-linked context and legacy entries (older archives have
-    # neither): extract only those parts to preview them
-    # Membership tests use here-strings: grep -q stops reading at the first
-    # match, and a writer in a pipe would then fail with SIGPIPE (pipefail).
-    local listing ids members=()
-    listing=$(archive_tar -tzf "$ARCHIVE_PATH" 2>/dev/null | sed 's|^\./||') || true
-    if grep -q '^session-context\(/\|$\)' <<< "$listing"; then
-        members+=(session-context)
-    fi
-    if grep -q '^extra-dirs\(/\|$\)' <<< "$listing"; then
-        members+=(extra-dirs)
-    fi
-    if [[ ${#members[@]} -gt 0 ]]; then
-        archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR" "${members[@]}" 2>/dev/null || true
-        ids=$(archive_session_ids)
-        restore_archived_context "$TEMP_DIR" false "$ids"
+    # neither): the same condition, IDs and refusals as execute_unpack
+    local ids unsafe
+    if [[ -e "$TEMP_DIR/session-context" || -L "$TEMP_DIR/session-context" || \
+        -e "$TEMP_DIR/extra-dirs" || -L "$TEMP_DIR/extra-dirs" ]]; then
+        ids=$(LC_ALL=C comm -12 \
+            <(archive_session_ids | LC_ALL=C sort -u) \
+            <(session_ids_in "$TEMP_DIR/sessions" | LC_ALL=C sort -u))
+        unsafe=$(archive_unsafe_context_entries)
+        restore_archived_context "$TEMP_DIR" false "$ids" "$unsafe"
         if [[ $((CONTEXT_RESTORE_NEW + CONTEXT_RESTORE_KEPT)) -gt 0 ]]; then
             echo "Session-Linked Context:"
             echo "  $CONTEXT_RESTORE_NEW item(s) to restore, $CONTEXT_RESTORE_KEPT already present (kept)"
@@ -2906,9 +3054,12 @@ show_preview_unpack() {
         echo ""
     fi
 
-    # Clean up temp dir but preserve TEMP_DIR variable for later use
-    rm -rf "$TEMP_DIR"
-    TEMP_DIR=""
+    # A dry run is done with the extraction; a real unpack reuses it
+    # (cleanup removes it on cancel or error)
+    if [[ "$DRY_RUN" == true ]]; then
+        rm -rf "$TEMP_DIR"
+        TEMP_DIR=""
+    fi
 }
 
 # Dispatch to appropriate preview function
@@ -3214,13 +3365,16 @@ execute_unpack() {
     echo "Starting unpack..."
     echo ""
 
-    # Create temp directory for extraction
-    TEMP_DIR=$(mktemp -d)
-    log_verbose "Created temp directory: $TEMP_DIR"
-
-    # Step 1: Extract archive
+    # Step 1: Extract archive (the preview already extracted it in full)
     log_info "Extracting archive..."
-    archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"
+    if [[ -z "$TEMP_DIR" || ! -d "$TEMP_DIR" ]]; then
+        TEMP_DIR=$(mktemp -d)
+        log_verbose "Created temp directory: $TEMP_DIR"
+        if ! archive_tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"; then
+            log_error "Failed to extract archive: $ARCHIVE_PATH"
+            exit 1
+        fi
+    fi
     log_success "Extracted archive"
 
     # Step 2: Read manifest for original path
@@ -3270,16 +3424,19 @@ execute_unpack() {
     # Step 6b: Restore session-linked context and legacy entries. Session
     # IDs do not change, so restored context is linked again; existing
     # entries are kept.
-    if [[ -d "$TEMP_DIR/session-context" || -d "$TEMP_DIR/extra-dirs" ]]; then
+    if [[ -e "$TEMP_DIR/session-context" || -L "$TEMP_DIR/session-context" || \
+        -e "$TEMP_DIR/extra-dirs" || -L "$TEMP_DIR/extra-dirs" ]]; then
         log_info "Restoring session-linked context..."
-        # Same membership as the preview: regular transcript members of the
-        # archive (no hard link records) that were extracted as regular
-        # files (session_ids_in)
-        local archive_ids
+        # Same membership and refusals as the preview: regular transcript
+        # members of the archive (no hard link records) that were extracted
+        # as regular files (session_ids_in), and no link or special record
+        # in a restored entry (archive_unsafe_context_entries)
+        local archive_ids unsafe
         archive_ids=$(LC_ALL=C comm -12 \
             <(archive_session_ids | LC_ALL=C sort -u) \
             <(session_ids_in "$TEMP_DIR/sessions" | LC_ALL=C sort -u))
-        restore_archived_context "$TEMP_DIR" true "$archive_ids"
+        unsafe=$(archive_unsafe_context_entries)
+        restore_archived_context "$TEMP_DIR" true "$archive_ids" "$unsafe"
         log_success "Restored $CONTEXT_RESTORE_NEW session-linked context item(s) and ${#LEGACY_RESTORE[@]} legacy context entr(ies)"
         if [[ $CONTEXT_RESTORE_KEPT -gt 0 ]]; then
             log_warn "Kept $CONTEXT_RESTORE_KEPT existing session-linked context item(s)"
