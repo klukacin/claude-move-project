@@ -380,7 +380,9 @@ What each operation does:
   (lexically or physically through a symlink) inside a destination or session
   directory that `--force` will actually remove is refused before anything is
   deleted; an archive inside an untouched session folder (when the archive's
-  `sessions/` is empty) is left alone. The temporary extraction directory
+  `sessions/` is empty) is left alone. Literal newline characters in project
+  paths (`<source>`, `<destination>`, `--from`, `--to`) are refused before any
+  write. The temporary extraction directory
   (`TMPDIR`) is canonicalized to its physical path first, so physically nested
   directories and inward-pointing symlinks into a deleted target are refused,
   while an outward-pointing symlink (such as `TMPDIR="$new/link"` pointing
