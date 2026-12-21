@@ -199,7 +199,7 @@ clamp ./my-app ~/projects
 | `-n, --dry-run` | Preview changes without executing |
 | `-f, --force` | Skip confirmation prompt |
 | `--json` | Output in JSON format (for --list) |
-| `--from <path>` | Original path (for --fix) |
+| `--from <path>` | Original path (for --fix; requires `--to`) |
 | `--to <path>` | New path (for --fix) |
 | `--encoding <mode>` | History path encoding: `posix` (default) or `windows` (for Git Bash / native Windows Claude Code history) |
 | `--no-backup` | Skip backup of history.jsonl |
@@ -379,6 +379,8 @@ The test suite covers:
 - Relative path resolution
 - mv-like destination behavior
 - Special characters (brackets, spaces, dots)
+- Paths with spaces, underscores and dots (including `.claude/worktrees/...` and Windows paths) across every command (Issue #11)
+- Relative paths that start with `-`, encoded names that look like options (`/n` -> `-n`), and output under `bash -O xpg_echo`
 - Symlink handling
 - Dry-run mode
 - Error conditions (missing source, existing dest)
@@ -393,7 +395,8 @@ The test suite covers:
 - Merging into an existing destination history folder, including `memory/`
 - Anchored session transcript `.jsonl` path rewriting and rollback
 - Windows encoding (`--encoding windows`), drive/UNC/MSYS normalization, and interactive pipe-safe prompts
-- `--prune` (orphaned folders, nothing to prune, dry-run)
+- `--prune` (orphaned folders, nothing to prune, dry-run, known-project lists larger than a pipe buffer)
+- Empty path arguments and `--fix --from` without `--to` are refused before any write
 
 Continuous integration runs the suite on Ubuntu, macOS, and Windows (Git Bash), plus `shellcheck`, on every push and pull request (`.github/workflows/ci.yml`). The macOS job matters because it runs bash 3.2, the oldest version clamp supports.
 

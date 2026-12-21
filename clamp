@@ -82,20 +82,23 @@ FIX_FROM=""
 FIX_TO=""
 PATH_ENCODING=posix
 
+# Messages and paths are printed with %s, never echo -e: a path such as
+# /w/new\table must not turn into a newline and a tab. Only the color
+# codes go through %b.
 log_info() {
-    echo -e "${BLUE}[INFO]${NC} $1"
+    printf '%b %s\n' "${BLUE}[INFO]${NC}" "$1"
 }
 
 log_success() {
-    echo -e "${GREEN}[OK]${NC} $1"
+    printf '%b %s\n' "${GREEN}[OK]${NC}" "$1"
 }
 
 log_warn() {
-    echo -e "${YELLOW}[WARN]${NC} $1"
+    printf '%b %s\n' "${YELLOW}[WARN]${NC}" "$1"
 }
 
 log_error() {
-    echo -e "${RED}[ERROR]${NC} $1" >&2
+    printf '%b %s\n' "${RED}[ERROR]${NC}" "$1" >&2
 }
 
 show_help() {
@@ -234,7 +237,7 @@ path_dirname() {
         printf '%s\n' "$1"
         return
     fi
-    parent=$(dirname "$1")
+    parent=$(dirname -- "$1") || return 1
     if [[ "$PATH_ENCODING" == windows && "$parent" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:$ ]]; then
         parent="$parent/"
     fi
@@ -243,12 +246,14 @@ path_dirname() {
 
 get_absolute_path() {
     local resolved
-    resolved=$(resolve_absolute_path "$1")
+    resolved=$(resolve_absolute_path "$1") || return 1
     if [[ "$PATH_ENCODING" == windows ]]; then
-        windows_path "$resolved"
-    else
-        printf '%s\n' "$resolved"
+        resolved=$(windows_path "$resolved") || return 1
     fi
+    if [[ -z "$resolved" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$resolved"
 }
 
 # Convert path to Claude's encoded format: /path/to/my_dir.v2 -> -path-to-my-dir-v2
@@ -259,8 +264,27 @@ encode_path() {
     if [[ "$PATH_ENCODING" == windows ]]; then
         path=$(windows_path "$path")
     fi
-    # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2
-    echo "${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
+    # Letters are spelled out: a range like A-Z is locale-dependent in bash 3.2.
+    # printf, not echo: /n and /e encode to "-n" and "-e", which echo takes
+    # for options.
+    local encoded="${path//[^ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789]/-}"
+    if [[ -z "$encoded" ]]; then
+        log_error "Cannot encode an empty project path"
+        return 1
+    fi
+    printf '%s\n' "$encoded"
+}
+
+# Encode every non-empty path in the newline-separated list $1, one per line.
+# Fails if any path cannot be encoded, so callers never mistake a project
+# for an unknown (orphaned) session folder.
+encode_path_list() {
+    local path encoded
+    while IFS= read -r path; do
+        [[ -z "$path" ]] && continue
+        encoded=$(encode_path "$path") || return 1
+        printf '%s\n' "$encoded"
+    done <<< "$1"
 }
 
 # MSYS mount aliases such as /tmp need the same drive path as Claude Code.
@@ -273,30 +297,42 @@ filesystem_pwd() {
 }
 
 # Resolve the shell filesystem path (macOS, Linux and Git Bash).
-# Recursively resolves paths even when destination doesn't exist
+# Recursively resolves paths even when destination doesn't exist. A relative
+# path that starts with "-" gets a "./" prefix first, so dirname, basename
+# and cd never read it as an option. Fails, printing nothing, on an empty
+# path or when a step fails.
 resolve_absolute_path() {
     local path="$1"
+    if [[ -z "$path" ]]; then
+        return 1
+    fi
+    if [[ "$path" == -* ]]; then
+        path="./$path"
+    fi
     if [[ -d "$path" ]]; then
-        (cd "$path" && filesystem_pwd)
+        (cd -- "$path" && filesystem_pwd)
     elif [[ -f "$path" ]]; then
-        local dir
-        dir=$(path_dirname "$path")
-        local resolved_dir
-        resolved_dir=$(cd "$dir" && filesystem_pwd)
-        printf '%s/%s\n' "${resolved_dir%/}" "$(basename "$path")"
+        local dir base resolved_dir
+        dir=$(path_dirname "$path") || return 1
+        base=$(basename -- "$path") || return 1
+        resolved_dir=$(cd -- "$dir" && filesystem_pwd) || return 1
+        printf '%s/%s\n' "${resolved_dir%/}" "$base"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
         local parent base resolved_parent candidate
-        parent=$(path_dirname "$path")
-        base=$(basename "$path")
+        parent=$(path_dirname "$path") || return 1
+        base=$(basename -- "$path") || return 1
         if [[ "$parent" == "$path" ]]; then
-            echo "$path"
+            printf '%s\n' "$path"
             return
         fi
         if [[ -d "$parent" ]]; then
-            resolved_parent=$(cd "$parent" && filesystem_pwd)
+            resolved_parent=$(cd -- "$parent" && filesystem_pwd) || return 1
         else
-            resolved_parent=$(resolve_absolute_path "$parent")
+            resolved_parent=$(resolve_absolute_path "$parent") || return 1
+        fi
+        if [[ -z "$resolved_parent" || -z "$base" ]]; then
+            return 1
         fi
         if [[ "$base" == "." ]]; then
             candidate="$resolved_parent"
@@ -304,7 +340,7 @@ resolve_absolute_path() {
             if [[ "$resolved_parent" == */ ]]; then
                 candidate="$resolved_parent"
             else
-                candidate=$(path_dirname "$resolved_parent")
+                candidate=$(path_dirname "$resolved_parent") || return 1
             fi
         elif [[ "$resolved_parent" == */ ]]; then
             candidate="$resolved_parent$base"
@@ -312,9 +348,9 @@ resolve_absolute_path() {
             candidate="$resolved_parent/$base"
         fi
         if [[ -d "$candidate" ]]; then
-            (cd "$candidate" && filesystem_pwd)
+            (cd -- "$candidate" && filesystem_pwd)
         else
-            echo "$candidate"
+            printf '%s\n' "$candidate"
         fi
     fi
 }
@@ -387,6 +423,36 @@ sed_in_place() {
     else
         sed -i "$@" "$file"
     fi
+}
+
+# Quote a path for a command line printed for the user to paste, such as
+# "cd <dest> && claude --continue". Plain paths are printed as they are;
+# any other path (spaces, quotes, $, ...) is single-quoted. Done with sed so
+# bash 3.2 and bash 5.2 agree.
+shell_quote() {
+    local plain='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./:@%+=,-]+$'
+    if [[ "$1" =~ $plain ]]; then
+        printf '%s\n' "$1"
+    else
+        printf "'%s'\n" "$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")"
+    fi
+}
+
+# Quote a path for a printed command line, as shell_quote does. A relative
+# path that starts with "-" gets a "./" prefix, so cd and mkdir do not read
+# it as an option.
+shell_quote_path() {
+    if [[ "$1" == -* ]]; then
+        shell_quote "./$1"
+    else
+        shell_quote "$1"
+    fi
+}
+
+# Escape a literal name for find -name, which reads it as a glob: a project
+# called "My App [v1]" must not match "My App v".
+escape_glob() {
+    printf '%s\n' "$1" | sed 's/[][*?\\]/\\&/g'
 }
 
 # Rewrite project paths in history.jsonl: the exact path, plus the prefix
@@ -500,7 +566,7 @@ rewrite_paths_in_session_jsonls() {
 
         relative="${file#"$PROJECTS_DIR"/}"
         backup="$TRANSCRIPT_BACKUP_DIR/originals/$relative"
-        mkdir -p "$(dirname "$backup")"
+        mkdir -p "$(dirname -- "$backup")"
         cp -p "$file" "$backup"
         TRANSCRIPT_BACKUPS+=("$relative")
         log_verbose "Updating session transcript: $file"
@@ -547,7 +613,7 @@ create_backup() {
 # Verbose logging (only when -v flag is set)
 log_verbose() {
     if [[ "$VERBOSE" == true ]]; then
-        echo -e "${BLUE}[VERBOSE]${NC} $1"
+        printf '%b %s\n' "${BLUE}[VERBOSE]${NC}" "$1"
     fi
 }
 
@@ -710,7 +776,7 @@ build_history_plan() {
         if [[ ! -d "$folder" ]]; then
             continue
         fi
-        name=$(basename "$folder")
+        name=$(basename -- "$folder")
         if is_child_history_folder "$name" "$old_path" "$new_path"; then
             if [[ "$name" == "$old_encoded"* ]]; then
                 suffix="${name#"$old_encoded"}"
@@ -809,11 +875,11 @@ print_nested_plan() {
         if [[ "${PLAN_KIND[$i]}" != "nested" ]]; then
             continue
         fi
-        echo "$indent${PLAN_SRC[$i]}/"
+        printf '%s\n' "$indent${PLAN_SRC[$i]}/"
         if plan_will_merge "$i"; then
-            echo "$indent  → ${PLAN_DST[$i]}/ (exists, contents will be merged)"
+            printf '%s\n' "$indent  → ${PLAN_DST[$i]}/ (exists, contents will be merged)"
         else
-            echo "$indent  → ${PLAN_DST[$i]}/"
+            printf '%s\n' "$indent  → ${PLAN_DST[$i]}/"
         fi
     done
 }
@@ -826,7 +892,7 @@ plan_nested_count() {
             n=$((n + 1))
         fi
     done
-    echo "$n"
+    printf '%s\n' "$n"
 }
 
 # mv that is recorded in the rollback journal
@@ -853,7 +919,7 @@ _merge_dir_contents() {
         if [[ ! -e "$entry" && ! -L "$entry" ]]; then
             continue
         fi
-        name=$(basename "$entry")
+        name=$(basename -- "$entry")
         if [[ -e "$dst/$name" || -L "$dst/$name" ]]; then
             if [[ -d "$entry" && ! -L "$entry" && -d "$dst/$name" && ! -L "$dst/$name" ]]; then
                 _merge_dir_contents "$entry" "$dst/$name"
@@ -876,13 +942,13 @@ _merge_dir_contents() {
 merge_history_folder() {
     local src="$1"
     local dst="$2"
-    log_info "Destination exists, merging contents: $(basename "$dst")"
+    log_info "Destination exists, merging contents: $(basename -- "$dst")"
     MERGE_COLLISIONS=0
     _merge_dir_contents "$src" "$dst"
     if [[ $MERGE_COLLISIONS -gt 0 ]]; then
         log_warn "Source folder not empty after merge ($MERGE_COLLISIONS colliding entries kept), review it before --prune: $src"
     else
-        log_success "Merged history folder: $(basename "$src")"
+        log_success "Merged history folder: $(basename -- "$src")"
     fi
 }
 
@@ -1096,6 +1162,8 @@ cleanup() {
 parse_args() {
     local arg1_set=false
     local arg2_set=false
+    local fix_from_set=false
+    local fix_to_set=false
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -1125,7 +1193,12 @@ parse_args() {
                     log_error "--from requires a path argument"
                     exit 1
                 fi
+                if [[ -z "$1" ]]; then
+                    log_error "Empty path argument for --from"
+                    exit 1
+                fi
                 FIX_FROM="$1"
+                fix_from_set=true
                 shift
                 ;;
             --to)
@@ -1134,7 +1207,12 @@ parse_args() {
                     log_error "--to requires a path argument"
                     exit 1
                 fi
+                if [[ -z "$1" ]]; then
+                    log_error "Empty path argument for --to"
+                    exit 1
+                fi
                 FIX_TO="$1"
+                fix_to_set=true
                 shift
                 ;;
             --encoding)
@@ -1156,7 +1234,7 @@ parse_args() {
                 exit 0
                 ;;
             --version)
-                echo "clamp v$VERSION"
+                printf '%s\n' "clamp v$VERSION"
                 exit 0
                 ;;
             --remove)
@@ -1233,6 +1311,13 @@ parse_args() {
                 exit 1
                 ;;
             *)
+                # An empty path (often an unset, quoted variable) must not
+                # pick another mode, such as automatic --fix.
+                if [[ -z "$1" ]]; then
+                    log_error "Empty path argument"
+                    echo "Use --help for usage information"
+                    exit 1
+                fi
                 if [[ "$arg1_set" == false ]]; then
                     ARG1="$1"
                     arg1_set=true
@@ -1268,7 +1353,7 @@ parse_args() {
         fi
         SOURCE="$ARG1"
         local source_basename
-        source_basename=$(basename "$ARG1")
+        source_basename=$(basename -- "$ARG1")
         DESTINATION="./$source_basename"
         return
     fi
@@ -1331,9 +1416,24 @@ parse_args() {
             # No arguments required
             ;;
         fix)
-            # Optional: single path arg or --from/--to
+            # Optional: single path arg or --from/--to. A --from without a
+            # --to never falls back to automatic repair of every project.
+            if [[ "$fix_from_set" == true && "$fix_to_set" == false ]]; then
+                log_error "--from requires --to <new-path>"
+                echo "Usage: clamp --fix --from <old-path> --to <new-path>"
+                exit 1
+            fi
             if [[ "$arg1_set" == true ]]; then
+                if [[ "$fix_to_set" == true ]]; then
+                    log_error "Give the new path either as an argument or with --to, not both"
+                    exit 1
+                fi
                 FIX_TO="$ARG1"
+                fix_to_set=true
+            fi
+            if [[ "$fix_from_set" == true && -z "$FIX_FROM" ]] || [[ "$fix_to_set" == true && -z "$FIX_TO" ]]; then
+                log_error "Empty path argument for --fix"
+                exit 1
             fi
             ;;
         verify)
@@ -1366,7 +1466,7 @@ validate_source_project() {
         log_error "Source directory does not exist: $SOURCE"
         exit 1
     fi
-    SOURCE_ABS=$(get_absolute_path "$SOURCE")
+    SOURCE_ABS=$(get_absolute_path "$SOURCE") || SOURCE_ABS=""
     log_verbose "Resolved source path: $SOURCE_ABS"
 
     # On case-insensitive filesystems (macOS APFS), `cd "$path" && pwd` preserves
@@ -1396,7 +1496,7 @@ validate_source_project() {
     fi
 
     # Calculate encoded path
-    OLD_ENCODED=$(encode_path "$SOURCE_ABS")
+    OLD_ENCODED=$(encode_path "$SOURCE_ABS") || exit 1
     log_verbose "Encoded path: $OLD_ENCODED"
 }
 
@@ -1407,7 +1507,7 @@ validate_move() {
     # Handle mv-like behavior: if destination is an existing directory, move INTO it
     if [[ -d "$DESTINATION" ]]; then
         local source_basename
-        source_basename=$(basename "$SOURCE_ABS")
+        source_basename=$(basename -- "$SOURCE_ABS")
         DESTINATION="$DESTINATION/$source_basename"
         log_verbose "Destination is a directory, will move to: $DESTINATION"
     fi
@@ -1419,11 +1519,11 @@ validate_move() {
     raw_parent=$(path_dirname "$DESTINATION")
     if [[ ! -d "$raw_parent" && "$PARENTS" != true ]]; then
         log_error "Destination parent directory does not exist: $raw_parent"
-        echo "Create it first with: mkdir -p \"$raw_parent\""
+        printf '%s\n' "Create it first with: mkdir -p $(shell_quote_path "$raw_parent")"
         echo "Or use -p/--parents to create automatically"
         exit 1
     fi
-    DEST_ABS=$(get_absolute_path "$DESTINATION")
+    DEST_ABS=$(get_absolute_path "$DESTINATION") || DEST_ABS=""
     log_verbose "Resolved destination path: $DEST_ABS"
 
     # Validate destination path is absolute
@@ -1454,7 +1554,7 @@ validate_move() {
     fi
 
     # Calculate new encoded path
-    NEW_ENCODED=$(encode_path "$DEST_ABS")
+    NEW_ENCODED=$(encode_path "$DEST_ABS") || exit 1
     log_verbose "Old encoded path: $OLD_ENCODED"
     log_verbose "New encoded path: $NEW_ENCODED"
 
@@ -1491,7 +1591,7 @@ validate_pack() {
     # Generate default archive path if not provided
     if [[ -z "$ARCHIVE_PATH" ]]; then
         local project_name
-        project_name=$(basename "$SOURCE_ABS")
+        project_name=$(basename -- "$SOURCE_ABS")
         ARCHIVE_PATH="$(pwd)/${project_name}.claudepack"
     fi
 
@@ -1505,10 +1605,13 @@ validate_pack() {
     archive_parent=$(path_dirname "$ARCHIVE_PATH")
     if [[ ! -d "$archive_parent" ]]; then
         log_error "Archive parent directory does not exist: $archive_parent"
-        echo "Create it first with: mkdir -p \"$archive_parent\""
+        printf '%s\n' "Create it first with: mkdir -p $(shell_quote_path "$archive_parent")"
         exit 1
     fi
-    ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH")
+    if ! ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH") || ! is_absolute_path "$ARCHIVE_PATH"; then
+        log_error "Failed to resolve archive path"
+        exit 1
+    fi
     log_verbose "Archive path: $ARCHIVE_PATH"
 
     # Check archive doesn't already exist (unless force)
@@ -1561,12 +1664,12 @@ validate_unpack() {
             fi
         else
             log_error "Destination parent directory does not exist: $dest_parent"
-            echo "Create it first with: mkdir -p \"$dest_parent\""
+            printf '%s\n' "Create it first with: mkdir -p $(shell_quote_path "$dest_parent")"
             echo "Or use -p/--parents to create automatically"
             exit 1
         fi
     fi
-    DEST_ABS=$(get_absolute_path "$DESTINATION")
+    DEST_ABS=$(get_absolute_path "$DESTINATION") || DEST_ABS=""
     log_verbose "Resolved destination path: $DEST_ABS"
 
     # Validate destination path is absolute
@@ -1584,7 +1687,7 @@ validate_unpack() {
     fi
 
     # Calculate new encoded path
-    NEW_ENCODED=$(encode_path "$DEST_ABS")
+    NEW_ENCODED=$(encode_path "$DEST_ABS") || exit 1
     log_verbose "New encoded path: $NEW_ENCODED"
 
     # Check if session folder already exists
@@ -1598,6 +1701,17 @@ validate_unpack() {
 # Validate inputs for info operation
 validate_info() {
     validate_source_project
+}
+
+# Resolve a --fix path to an absolute path, or fail with an error, so a
+# failed resolution never turns into the working directory or an empty path.
+resolve_fix_path() {
+    local resolved
+    if ! resolved=$(get_absolute_path "$1") || ! is_absolute_path "$resolved"; then
+        log_error "Failed to resolve path: $1"
+        return 1
+    fi
+    printf '%s\n' "$resolved"
 }
 
 # Validate inputs for fix operation
@@ -1614,15 +1728,15 @@ validate_fix() {
             log_error "Destination path does not exist: $FIX_TO"
             exit 1
         fi
-        FIX_FROM=$(get_absolute_path "$FIX_FROM")
-        FIX_TO=$(get_absolute_path "$FIX_TO")
+        FIX_FROM=$(resolve_fix_path "$FIX_FROM") || exit 1
+        FIX_TO=$(resolve_fix_path "$FIX_TO") || exit 1
     elif [[ -n "$FIX_TO" ]]; then
         # Single path: project's new location, auto-detect old
         if [[ ! -d "$FIX_TO" ]]; then
             log_error "Path does not exist: $FIX_TO"
             exit 1
         fi
-        FIX_TO=$(get_absolute_path "$FIX_TO")
+        FIX_TO=$(resolve_fix_path "$FIX_TO") || exit 1
     fi
     # No args: full auto-detect mode — validated during execute
 }
@@ -1663,16 +1777,16 @@ show_preview_move() {
     echo ""
 
     echo "Project Move:"
-    echo "  From: $SOURCE_ABS"
-    echo "  To:   $DEST_ABS"
+    printf '%s\n' "  From: $SOURCE_ABS"
+    printf '%s\n' "  To:   $DEST_ABS"
     if [[ "$NEED_CREATE_PARENTS" == true ]]; then
-        echo "  Parent directories will be created: $(path_dirname "$DEST_ABS")"
+        printf '%s\n' "  Parent directories will be created: $(path_dirname "$DEST_ABS")"
     fi
     echo ""
 
     echo "History Migration:"
-    echo "  From: $PROJECTS_DIR/$OLD_ENCODED/"
-    echo "  To:   $PROJECTS_DIR/$NEW_ENCODED/"
+    printf '%s\n' "  From: $PROJECTS_DIR/$OLD_ENCODED/"
+    printf '%s\n' "  To:   $PROJECTS_DIR/$NEW_ENCODED/"
     if [[ ${#PLAN_KIND[@]} -gt 0 && "${PLAN_KIND[0]}" == "root" ]] && plan_will_merge 0; then
         echo "  Note: destination folder exists, contents will be merged"
     fi
@@ -1681,7 +1795,7 @@ show_preview_move() {
     if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         local session_count
         session_count=$(count_sessions "$OLD_ENCODED")
-        echo "  Sessions: $session_count JSONL file(s)"
+        printf '%s\n' "  Sessions: $session_count JSONL file(s)"
     else
         echo "  Sessions: (no history folder found)"
     fi
@@ -1695,7 +1809,7 @@ show_preview_move() {
     fi
     if plan_has_overlap; then
         echo "Note: some old and new history folder names overlap; those folders"
-        echo "      are moved through a temporary staging name inside $PROJECTS_DIR"
+        printf '%s\n' "      are moved through a temporary staging name inside $PROJECTS_DIR"
         echo ""
     fi
 
@@ -1710,10 +1824,10 @@ show_preview_move() {
         entry_count=$(count_history_entries "$SOURCE_ABS")
         nested_entry_count=$(count_history_entries "$SOURCE_ABS" nested)
         echo "History Index Updates:"
-        echo "  File: $HISTORY_FILE"
-        echo "  Entries to update: $entry_count reference(s)"
+        printf '%s\n' "  File: $HISTORY_FILE"
+        printf '%s\n' "  Entries to update: $entry_count reference(s)"
         if [[ $nested_entry_count -gt 0 ]]; then
-            echo "  Nested entries to update: $nested_entry_count reference(s)"
+            printf '%s\n' "  Nested entries to update: $nested_entry_count reference(s)"
         fi
     else
         echo "History Index: (file not found)"
@@ -1722,7 +1836,7 @@ show_preview_move() {
 
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
-        echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        printf '%s\n' "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
         echo ""
     fi
 }
@@ -1740,18 +1854,18 @@ show_preview_remove() {
     local project_size
     project_size=$(get_folder_size "$SOURCE_ABS")
     echo "Project to DELETE:"
-    echo "  Path: $SOURCE_ABS"
-    echo "  Size: $project_size"
+    printf '%s\n' "  Path: $SOURCE_ABS"
+    printf '%s\n' "  Size: $project_size"
     echo ""
 
     echo "Session Data to DELETE:"
-    echo "  Path: $PROJECTS_DIR/$OLD_ENCODED/"
+    printf '%s\n' "  Path: $PROJECTS_DIR/$OLD_ENCODED/"
     if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         local session_size session_count
         session_size=$(get_folder_size "$PROJECTS_DIR/$OLD_ENCODED")
         session_count=$(find "$PROJECTS_DIR/$OLD_ENCODED" -name "*.jsonl" 2>/dev/null | wc -l | tr -d ' ')
-        echo "  Size: $session_size"
-        echo "  Sessions: $session_count JSONL file(s)"
+        printf '%s\n' "  Size: $session_size"
+        printf '%s\n' "  Sessions: $session_count JSONL file(s)"
     else
         echo "  (no history folder found)"
     fi
@@ -1761,7 +1875,7 @@ show_preview_remove() {
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
         entry_count=$(count_history_entries "$SOURCE_ABS")
-        echo "History Index Entries to REMOVE: $entry_count"
+        printf '%s\n' "History Index Entries to REMOVE: $entry_count"
     fi
     echo ""
 
@@ -1782,18 +1896,18 @@ show_preview_pack() {
     local project_size
     project_size=$(get_folder_size "$SOURCE_ABS")
     echo "Project to Archive:"
-    echo "  Path: $SOURCE_ABS"
-    echo "  Size: $project_size"
+    printf '%s\n' "  Path: $SOURCE_ABS"
+    printf '%s\n' "  Size: $project_size"
     echo ""
 
     echo "Session Data to Include:"
-    echo "  Path: $PROJECTS_DIR/$OLD_ENCODED/"
+    printf '%s\n' "  Path: $PROJECTS_DIR/$OLD_ENCODED/"
     if [[ -d "$PROJECTS_DIR/$OLD_ENCODED" ]]; then
         local session_size session_count
         session_size=$(get_folder_size "$PROJECTS_DIR/$OLD_ENCODED")
         session_count=$(find "$PROJECTS_DIR/$OLD_ENCODED" -name "*.jsonl" 2>/dev/null | wc -l | tr -d ' ')
-        echo "  Size: $session_size"
-        echo "  Sessions: $session_count JSONL file(s)"
+        printf '%s\n' "  Size: $session_size"
+        printf '%s\n' "  Sessions: $session_count JSONL file(s)"
     else
         echo "  (no history folder found)"
     fi
@@ -1803,12 +1917,12 @@ show_preview_pack() {
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
         entry_count=$(count_history_entries "$SOURCE_ABS")
-        echo "History Index Entries: $entry_count"
+        printf '%s\n' "History Index Entries: $entry_count"
     fi
     echo ""
 
     echo "Archive will be created at:"
-    echo "  $ARCHIVE_PATH"
+    printf '%s\n' "  $ARCHIVE_PATH"
     echo ""
 }
 
@@ -1850,24 +1964,24 @@ show_preview_unpack() {
     local archive_size
     archive_size=$(du -h "$ARCHIVE_PATH" 2>/dev/null | cut -f1)
     echo "Archive:"
-    echo "  Path: $ARCHIVE_PATH"
-    echo "  Size: $archive_size"
+    printf '%s\n' "  Path: $ARCHIVE_PATH"
+    printf '%s\n' "  Size: $archive_size"
     if [[ -n "$pack_version" ]]; then
-        echo "  Version: $pack_version"
+        printf '%s\n' "  Version: $pack_version"
     fi
     if [[ -n "$pack_date" ]]; then
-        echo "  Packed: $pack_date"
+        printf '%s\n' "  Packed: $pack_date"
     fi
     echo ""
 
     if [[ -n "$original_path" ]]; then
-        echo "Original Location: $original_path"
+        printf '%s\n' "Original Location: $original_path"
     fi
-    echo "Destination: $DEST_ABS"
+    printf '%s\n' "Destination: $DEST_ABS"
     echo ""
 
     echo "Session Data will be created at:"
-    echo "  $PROJECTS_DIR/$NEW_ENCODED/"
+    printf '%s\n' "  $PROJECTS_DIR/$NEW_ENCODED/"
     echo ""
 
     if [[ -n "$original_path" && "$original_path" != "$DEST_ABS" ]]; then
@@ -1877,7 +1991,7 @@ show_preview_unpack() {
 
     if [[ "$BACKUP" == true && -f "$HISTORY_FILE" ]]; then
         echo "Backup will be created at:"
-        echo "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
+        printf '%s\n' "  $HISTORY_FILE.backup.$(date +%Y%m%d-%H%M%S)"
         echo ""
     fi
 
@@ -1997,7 +2111,7 @@ execute_move() {
     log_success "Migration complete!"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $DEST_ABS && claude --continue"
+    printf '%s\n' "  cd $(shell_quote_path "$DEST_ABS") && claude --continue"
 }
 
 # Execute remove operation
@@ -2077,7 +2191,7 @@ execute_pack() {
     # Step 4: Create manifest
     log_info "Creating manifest..."
     local project_name
-    project_name=$(basename "$SOURCE_ABS")
+    project_name=$(basename -- "$SOURCE_ABS")
     cat > "$TEMP_DIR/manifest.json" << EOF
 {
   "version": "$VERSION",
@@ -2108,11 +2222,11 @@ EOF
     echo ""
     log_success "Pack complete!"
     echo ""
-    echo "Archive created: $ARCHIVE_PATH"
-    echo "Size: $archive_size"
+    printf '%s\n' "Archive created: $ARCHIVE_PATH"
+    printf '%s\n' "Size: $archive_size"
     echo ""
     echo "To unpack on another machine:"
-    echo "  clamp --unpack $ARCHIVE_PATH <destination>"
+    printf '%s\n' "  clamp --unpack $(shell_quote_path "$ARCHIVE_PATH") <destination>"
 }
 
 # Execute unpack operation
@@ -2195,10 +2309,10 @@ execute_unpack() {
     echo ""
     log_success "Unpack complete!"
     echo ""
-    echo "Project restored to: $DEST_ABS"
+    printf '%s\n' "Project restored to: $DEST_ABS"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $DEST_ABS && claude --continue"
+    printf '%s\n' "  cd $(shell_quote_path "$DEST_ABS") && claude --continue"
 }
 
 # Get last modified time of a file in human-readable format
@@ -2233,10 +2347,32 @@ count_sessions() {
 
 # Check if a value exists in a newline-separated string
 # Usage: if _list_has "$seen_list" "$value"; then ...
+# Uses an in-shell exact newline-delimited comparison (no pipes, no forks,
+# no temp files from bash 3.2 here-strings) with case sensitivity forced.
 _list_has() {
     local list="$1"
     local val="$2"
-    printf '%s\n' "$list" | grep -qFx -- "$val" 2>/dev/null
+    if shopt -q nocasematch; then
+        shopt -u nocasematch
+        local rc=0
+        [[ $'\n'"$list"$'\n' == *$'\n'"$val"$'\n'* ]] || rc=1
+        shopt -s nocasematch
+        return "$rc"
+    fi
+    [[ $'\n'"$list"$'\n' == *$'\n'"$val"$'\n'* ]]
+}
+
+# Exact lookup of a session folder name in a known-encoding list. Returns 0
+# when the name is known and 1 when it is confirmed unknown. A failed lookup
+# exits, so it can never mark a folder orphaned (and let --prune delete it).
+_encoding_is_known() {
+    local rc=0
+    _list_has "$1" "$2" || rc=$?
+    if [[ $rc -gt 1 ]]; then
+        log_error "Failed to look up session folder $2 in the known project list (status $rc)"
+        exit 1
+    fi
+    return "$rc"
 }
 
 # Count history.jsonl lines whose project is exactly the path, or (with a
@@ -2287,19 +2423,14 @@ execute_list() {
     # Note: We can't reliably decode encoded paths (hyphens in names collide),
     # so we check if any known project encodes to each session folder
     local known_encoded=""
-    if [[ -n "$seen" ]]; then
-        while IFS= read -r kp; do
-            [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
-        done <<< "$seen"
-    fi
+    known_encoded=$(encode_path_list "$seen") || exit 1
 
     if [[ -d "$PROJECTS_DIR" ]]; then
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
-            if ! _list_has "$known_encoded" "$encoded"; then
+            encoded=$(basename -- "$session_dir")
+            if ! _encoding_is_known "$known_encoded" "$encoded"; then
                 local label="(orphaned session: $encoded)"
                 projects="${projects}${projects:+$'\n'}${label}"
             fi
@@ -2394,12 +2525,12 @@ execute_list() {
                 size_info=" | sessions: $session_size"
             fi
 
-            echo -e "  $status_icon $proj_path$status_label"
+            printf '  %b %s%b\n' "$status_icon" "$proj_path" "$status_label"
             echo -e "    Sessions: $sessions$size_info"
         done <<< "$projects"
 
         echo ""
-        echo "Total: $project_count projects ($healthy healthy, $broken broken)"
+        printf '%s\n' "Total: $project_count projects ($healthy healthy, $broken broken)"
         if [[ $broken -gt 0 ]]; then
             echo -e "${YELLOW}Run 'clamp --fix' to repair broken references${NC}"
         fi
@@ -2437,7 +2568,7 @@ execute_verify() {
         echo -e "  ${RED}Found $broken_count broken history reference(s):${NC}"
         while IFS= read -r bp; do
             [[ -z "$bp" ]] && continue
-            echo -e "    ${RED}✗${NC} $bp"
+            printf '    %b %s\n' "${RED}✗${NC}" "$bp"
         done <<< "$broken_history"
         issues=$((issues + broken_count))
     else
@@ -2449,12 +2580,7 @@ execute_verify() {
     # Build a list of all encoded paths that map to known history projects
     log_info "Checking session folders..."
     local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r pp; do
-            [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
-        done <<< "$unique_projects"
-    fi
+    known_encoded=$(encode_path_list "$unique_projects") || exit 1
 
     local orphaned_sessions=""
     local orphaned_count=0
@@ -2462,11 +2588,11 @@ execute_verify() {
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
+            encoded=$(basename -- "$session_dir")
             # A session folder is orphaned if no project in history encodes to it
             # AND no project directory on disk encodes to it
             local has_match=false
-            if _list_has "$known_encoded" "$encoded"; then
+            if _encoding_is_known "$known_encoded" "$encoded"; then
                 has_match=true
             fi
             if [[ "$has_match" == false ]]; then
@@ -2482,7 +2608,7 @@ execute_verify() {
             [[ -z "$os" ]] && continue
             local size
             size=$(get_folder_size "$PROJECTS_DIR/$os")
-            echo -e "    ${YELLOW}?${NC} $PROJECTS_DIR/$os ($size)"
+            printf '    %b %s (%s)\n' "${YELLOW}?${NC}" "$PROJECTS_DIR/$os" "$size"
         done <<< "$orphaned_sessions"
         issues=$((issues + orphaned_count))
     else
@@ -2505,7 +2631,7 @@ execute_verify() {
                     if [[ $missing_sessions -eq 0 ]]; then
                         echo -e "  ${YELLOW}Projects with history entries but no session folder:${NC}"
                     fi
-                    echo -e "    ${YELLOW}?${NC} $proj_path"
+                    printf '    %b %s\n' "${YELLOW}?${NC}" "$proj_path"
                     ((missing_sessions++)) || true
                 fi
             done <<< "$unique_hist"
@@ -2539,12 +2665,7 @@ execute_prune() {
     unique_projects=$(_extract_history_projects)
 
     local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r pp; do
-            [[ -z "$pp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$pp")"
-        done <<< "$unique_projects"
-    fi
+    known_encoded=$(encode_path_list "$unique_projects") || exit 1
 
     # Find orphaned session folders
     local orphaned=""
@@ -2553,8 +2674,8 @@ execute_prune() {
         for session_dir in "$PROJECTS_DIR"/*/; do
             [[ -d "$session_dir" ]] || continue
             local encoded
-            encoded=$(basename "$session_dir")
-            if ! _list_has "$known_encoded" "$encoded"; then
+            encoded=$(basename -- "$session_dir")
+            if ! _encoding_is_known "$known_encoded" "$encoded"; then
                 orphaned="${orphaned}${orphaned:+$'\n'}${encoded}"
                 ((orphaned_count++)) || true
             fi
@@ -2577,12 +2698,12 @@ execute_prune() {
         local size_kb
         size_kb=$(du -sk "$PROJECTS_DIR/$os" 2>/dev/null | cut -f1)
         total_size_kb=$((total_size_kb + size_kb))
-        echo -e "  ${YELLOW}●${NC} $PROJECTS_DIR/$os/ ($size)"
+        printf '  %b %s/ (%s)\n' "${YELLOW}●${NC}" "$PROJECTS_DIR/$os" "$size"
     done <<< "$orphaned"
     echo ""
 
     if [[ "$DRY_RUN" == true ]]; then
-        echo "Would remove $orphaned_count orphaned session folder(s)."
+        printf '%s\n' "Would remove $orphaned_count orphaned session folder(s)."
         echo "Run without --dry-run to delete."
         return 0
     fi
@@ -2619,7 +2740,7 @@ execute_prune() {
 # Execute info operation
 execute_info() {
     local encoded
-    encoded=$(encode_path "$SOURCE_ABS")
+    encoded=$(encode_path "$SOURCE_ABS") || exit 1
 
     echo ""
     echo "Claude Code Project Info"
@@ -2627,13 +2748,13 @@ execute_info() {
     echo ""
 
     # Project path and status
-    echo "Path: $SOURCE_ABS"
-    echo "Encoded: $encoded"
+    printf '%s\n' "Path: $SOURCE_ABS"
+    printf '%s\n' "Encoded: $encoded"
     if [[ -d "$SOURCE_ABS" ]]; then
         echo -e "Status: ${GREEN}exists${NC}"
         local project_size
         project_size=$(get_folder_size "$SOURCE_ABS")
-        echo "Project size: $project_size"
+        printf '%s\n' "Project size: $project_size"
     else
         echo -e "Status: ${RED}missing${NC}"
     fi
@@ -2654,14 +2775,14 @@ execute_info() {
     echo ""
 
     # Session folder
-    echo "Session folder: $PROJECTS_DIR/$encoded/"
+    printf '%s\n' "Session folder: $PROJECTS_DIR/$encoded/"
     if [[ -d "$PROJECTS_DIR/$encoded" ]]; then
         local session_count session_size
         session_count=$(count_sessions "$encoded")
         session_size=$(get_folder_size "$PROJECTS_DIR/$encoded")
         echo -e "  Status: ${GREEN}exists${NC}"
-        echo "  Sessions: $session_count JSONL file(s)"
-        echo "  Size: $session_size"
+        printf '%s\n' "  Sessions: $session_count JSONL file(s)"
+        printf '%s\n' "  Size: $session_size"
 
         # Show newest and oldest session
         local newest oldest
@@ -2669,10 +2790,10 @@ execute_info() {
         oldest=$(find "$PROJECTS_DIR/$encoded" -name "*.jsonl" -type f -exec stat -f "%m %N" {} \; 2>/dev/null | sort -n | head -1 | cut -d' ' -f2-)
 
         if [[ -n "$newest" ]]; then
-            echo "  Newest session: $(get_last_modified "$newest")"
+            printf '%s\n' "  Newest session: $(get_last_modified "$newest")"
         fi
         if [[ -n "$oldest" && "$oldest" != "$newest" ]]; then
-            echo "  Oldest session: $(get_last_modified "$oldest")"
+            printf '%s\n' "  Oldest session: $(get_last_modified "$oldest")"
         fi
     else
         echo -e "  Status: ${YELLOW}not found${NC}"
@@ -2683,7 +2804,7 @@ execute_info() {
     if [[ -f "$HISTORY_FILE" ]]; then
         local entry_count
         entry_count=$(count_history_entries "$SOURCE_ABS")
-        echo "History entries: $entry_count"
+        printf '%s\n' "History entries: $entry_count"
     else
         echo "History entries: (history file not found)"
     fi
@@ -2714,9 +2835,9 @@ execute_fix_explicit() {
     local new_path="$2"
     local confirmed="${3:-false}"
     local old_encoded
-    old_encoded=$(encode_path "$old_path")
+    old_encoded=$(encode_path "$old_path") || exit 1
     local new_encoded
-    new_encoded=$(encode_path "$new_path")
+    new_encoded=$(encode_path "$new_path") || exit 1
 
     log_info "Fixing: $old_path → $new_path"
     echo ""
@@ -2735,11 +2856,11 @@ execute_fix_explicit() {
         # session folders then already have the right names
         log_info "Session folder name unchanged (both paths share an encoding)"
     elif [[ ${#PLAN_KIND[@]} -gt 0 && "${PLAN_KIND[0]}" == "root" ]]; then
-        echo "Session folder: $PROJECTS_DIR/$old_encoded/"
+        printf '%s\n' "Session folder: $PROJECTS_DIR/$old_encoded/"
         if plan_will_merge 0; then
-            echo "  → $PROJECTS_DIR/$new_encoded/ (exists, contents will be merged)"
+            printf '%s\n' "  → $PROJECTS_DIR/$new_encoded/ (exists, contents will be merged)"
         else
-            echo "  → $PROJECTS_DIR/$new_encoded/"
+            printf '%s\n' "  → $PROJECTS_DIR/$new_encoded/"
         fi
         changes=1
     elif [[ -d "$PROJECTS_DIR/$new_encoded" ]]; then
@@ -2756,7 +2877,7 @@ execute_fix_explicit() {
     fi
     if plan_has_overlap; then
         echo "Note: some old and new session folder names overlap; those folders"
-        echo "      are moved through a temporary staging name inside $PROJECTS_DIR"
+        printf '%s\n' "      are moved through a temporary staging name inside $PROJECTS_DIR"
     fi
 
     if transcript_targets_exist "$old_path" "$new_path" "$new_encoded"; then
@@ -2770,11 +2891,11 @@ execute_fix_explicit() {
         entry_count=$(count_history_entries "$old_path")
         nested_entry_count=$(count_history_entries "$old_path" nested)
         if [[ $entry_count -gt 0 ]]; then
-            echo "History entries to update: $entry_count"
+            printf '%s\n' "History entries to update: $entry_count"
             changes=1
         fi
         if [[ $nested_entry_count -gt 0 ]]; then
-            echo "Nested history entries to update: $nested_entry_count"
+            printf '%s\n' "Nested history entries to update: $nested_entry_count"
             changes=1
         fi
     fi
@@ -2838,7 +2959,7 @@ execute_fix_explicit() {
     log_success "Fix complete!"
     echo ""
     echo "Resume your session with:"
-    echo "  cd $new_path && claude --continue"
+    printf '%s\n' "  cd $(shell_quote_path "$new_path") && claude --continue"
 }
 
 # Only pass a listed line number to sed. Bash arithmetic evaluates names in input.
@@ -2850,7 +2971,7 @@ valid_selection() {
 execute_fix_detect_old() {
     local new_path="$1"
     local new_name
-    new_name=$(basename "$new_path")
+    new_name=$(basename -- "$new_path")
 
     log_info "Looking for broken references that match: $new_name"
     echo ""
@@ -2868,7 +2989,7 @@ execute_fix_detect_old() {
                 [[ -z "$proj_path" ]] && continue
                 if [[ ! -d "$proj_path" ]]; then
                     local old_name
-                    old_name=$(basename "$proj_path")
+                    old_name=$(basename -- "$proj_path")
                     if [[ "$old_name" == "$new_name" ]] && ! _list_has "$seen" "$proj_path"; then
                         candidates="${candidates}${candidates:+$'\n'}${proj_path}"
                         seen="${seen}${seen:+$'\n'}${proj_path}"
@@ -2881,11 +3002,11 @@ execute_fix_detect_old() {
 
     if [[ $candidate_count -eq 0 ]]; then
         log_warn "No broken references found matching '$new_name'"
-        echo "Try: clamp --fix --from <old-path> --to $new_path"
+        printf '%s\n' "Try: clamp --fix --from <old-path> --to $(shell_quote_path "$new_path")"
         return 1
     elif [[ $candidate_count -eq 1 ]]; then
         local first_candidate
-        first_candidate=$(echo "$candidates" | head -1)
+        first_candidate=$(printf '%s\n' "$candidates" | head -1)
         log_info "Found match: $first_candidate"
         execute_fix_explicit "$first_candidate" "$new_path"
     else
@@ -2893,14 +3014,14 @@ execute_fix_detect_old() {
         local i=1
         while IFS= read -r c; do
             [[ -z "$c" ]] && continue
-            echo "  $i) $c"
+            printf '%s\n' "  $i) $c"
             ((i++)) || true
         done <<< "$candidates"
         echo ""
 
         if [[ "$FORCE" == true ]]; then
             local first_candidate
-            first_candidate=$(echo "$candidates" | head -1)
+            first_candidate=$(printf '%s\n' "$candidates" | head -1)
             log_info "Using first match (--force)"
             execute_fix_explicit "$first_candidate" "$new_path"
         else
@@ -2912,7 +3033,7 @@ execute_fix_detect_old() {
                 return 1
             fi
             local selected
-            selected=$(echo "$candidates" | sed -n "${choice}p")
+            selected=$(printf '%s\n' "$candidates" | sed -n "${choice}p")
             execute_fix_explicit "$selected" "$new_path"
         fi
     fi
@@ -2929,6 +3050,7 @@ execute_fix_auto() {
     local seen=""
     local unique_projects=""
 
+    local unique_projects=""
     if [[ -f "$HISTORY_FILE" ]]; then
         unique_projects=$(_extract_history_projects)
         if [[ -n "$unique_projects" ]]; then
@@ -2946,12 +3068,7 @@ execute_fix_auto() {
     # Also check orphaned session folders (ones not matching any history entry)
     # Build known encoded paths from history
     local known_encoded=""
-    if [[ -n "$unique_projects" ]]; then
-        while IFS= read -r kp; do
-            [[ -z "$kp" ]] && continue
-            known_encoded="${known_encoded}${known_encoded:+$'\n'}$(encode_path "$kp")"
-        done <<< "$unique_projects"
-    fi
+    known_encoded=$(encode_path_list "$unique_projects") || exit 1
 
     # Encoded folder names are lossy. Report them without guessing a source path.
     local has_orphans=false
@@ -2961,7 +3078,7 @@ execute_fix_auto() {
             [[ -d "$session_dir" ]] || continue
             encoded="${session_dir%/}"
             encoded="${encoded##*/}"
-            if ! _list_has "$known_encoded" "$encoded"; then
+            if ! _encoding_is_known "$known_encoded" "$encoded"; then
                 if [[ "$has_orphans" == false ]]; then
                     log_warn "Orphaned session folders (no matching history entry):"
                     has_orphans=true
@@ -2987,8 +3104,8 @@ execute_fix_auto() {
     while IFS= read -r bp <&3; do
         [[ -z "$bp" ]] && continue
         local bp_name
-        bp_name=$(basename "$bp")
-        echo -e "  ${RED}✗${NC} $bp"
+        bp_name=$(basename -- "$bp")
+        printf '  %b %s\n' "${RED}✗${NC}" "$bp"
 
         # Try to find the project by name on disk using common locations
         local matches=""
@@ -3016,26 +3133,26 @@ execute_fix_auto() {
                         matches="${matches}${matches:+$'\n'}${match_abs}"
                         match_seen="${match_seen}${match_seen:+$'\n'}${match_abs}"
                     fi
-                done < <(find "$search_dir" -maxdepth 3 -type d -name "$bp_name" 2>/dev/null)
+                done < <(find "$search_dir" -maxdepth 3 -type d -name "$(escape_glob "$bp_name")" 2>/dev/null)
             fi
         done
 
         local match_count=0
         if [[ -n "$matches" ]]; then
-            match_count=$(echo "$matches" | wc -l | tr -d ' ')
+            match_count=$(printf '%s\n' "$matches" | wc -l | tr -d ' ')
         fi
 
         if [[ $match_count -eq 0 ]]; then
             echo "    No matching directory found. Use:"
-            echo "    clamp --fix --from \"$bp\" --to <new-path>"
+            printf '%s\n' "    clamp --fix --from $(shell_quote_path "$bp") --to <new-path>"
         elif [[ $match_count -eq 1 ]]; then
             local single_match
-            single_match=$(echo "$matches" | head -1)
-            echo "    Possible match: $single_match"
+            single_match=$(printf '%s\n' "$matches" | head -1)
+            printf '%s\n' "    Possible match: $single_match"
             if [[ "$DRY_RUN" == true ]]; then
                 # Same read-only planner as an explicit fix: shows root and
                 # nested merges, staging and refusals, and writes nothing
-                echo "    Would fix: $bp → $single_match"
+                printf '%s\n' "    Would fix: $bp → $single_match"
                 if ! execute_fix_explicit "$bp" "$single_match"; then
                     log_warn "This fix would be refused (see the error above)"
                     refused=$((refused + 1))
@@ -3056,7 +3173,7 @@ execute_fix_auto() {
             local i=1
             while IFS= read -r m; do
                 [[ -z "$m" ]] && continue
-                echo "      $i) $m"
+                printf '%s\n' "      $i) $m"
                 ((i++)) || true
             done <<< "$matches"
             if [[ "$DRY_RUN" != true && "$FORCE" != true ]]; then
@@ -3069,7 +3186,7 @@ execute_fix_auto() {
                         return 1
                     fi
                     local selected
-                    selected=$(echo "$matches" | sed -n "${choice}p")
+                    selected=$(printf '%s\n' "$matches" | sed -n "${choice}p")
                     if [[ -n "$selected" ]]; then
                         execute_fix_explicit "$bp" "$selected" true
                         ((fixed++)) || true
@@ -3087,7 +3204,7 @@ execute_fix_auto() {
             return 1
         fi
     else
-        echo "Fixed $fixed of $broken_count broken reference(s)."
+        printf '%s\n' "Fixed $fixed of $broken_count broken reference(s)."
     fi
 }
 
@@ -3110,7 +3227,7 @@ execute() {
             pack)   action_desc="pack" ;;
             unpack) action_desc="unpack" ;;
         esac
-        echo "Run without --dry-run to execute $action_desc."
+        printf '%s\n' "Run without --dry-run to execute $action_desc."
         return 0
     fi
 
@@ -3134,7 +3251,10 @@ main() {
         exit 1
     fi
     if [[ "$PATH_ENCODING" == windows ]]; then
-        CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")")
+        if ! CLAUDE_DIR=$(get_absolute_path "$(windows_path "$CLAUDE_DIR")"); then
+            log_error "Failed to resolve the Claude config directory"
+            exit 1
+        fi
         PROJECTS_DIR="$CLAUDE_DIR/projects"
         HISTORY_FILE="$CLAUDE_DIR/history.jsonl"
     fi
