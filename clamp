@@ -319,7 +319,8 @@ parent_dir_exact() {
 
 get_absolute_path() {
     local resolved
-    resolved=$(resolve_absolute_path "$1")
+    resolved=$(resolve_absolute_path "$1" && printf x) || return 1
+    resolved="${resolved%$'\nx'}"
     if [[ "$PATH_ENCODING" == windows ]]; then
         windows_path "$resolved"
     else
@@ -363,20 +364,32 @@ resolve_absolute_path() {
         else
             return 1
         fi
-        printf '%s/%s\n' "${resolved_dir%/}" "$(basename -- "$path")"
+        printf '%s/%s\n' "${resolved_dir%/}" "${path##*/}"
     else
         # Path doesn't exist yet, resolve via parent and normalize . / ..
-        local parent base resolved_parent candidate
-        parent=$(path_dirname "$path")
-        base=$(basename "$path")
-        if [[ "$parent" == "$path" ]]; then
-            echo "$path"
+        local p="$path" parent base resolved_parent candidate
+        while [[ "$p" == */ && "$p" != "/" && "$p" != [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; do
+            p="${p%/}"
+        done
+        parent_dir_exact "$p"
+        parent="$REPLY"
+        base="${p##*/}"
+        if [[ "$parent" == "$p" ]]; then
+            printf '%s\n' "$p"
             return
         fi
         if [[ -d "$parent" ]]; then
-            resolved_parent=$(cd "$parent" && filesystem_pwd)
+            if resolved_parent=$(cd "$parent" && filesystem_pwd && printf x); then
+                resolved_parent="${resolved_parent%$'\nx'}"
+            else
+                return 1
+            fi
         else
-            resolved_parent=$(resolve_absolute_path "$parent")
+            if resolved_parent=$(resolve_absolute_path "$parent" && printf x); then
+                resolved_parent="${resolved_parent%$'\nx'}"
+            else
+                return 1
+            fi
         fi
         if [[ "$base" == "." ]]; then
             candidate="$resolved_parent"
@@ -384,7 +397,8 @@ resolve_absolute_path() {
             if [[ "$resolved_parent" == */ ]]; then
                 candidate="$resolved_parent"
             else
-                candidate=$(path_dirname "$resolved_parent")
+                parent_dir_exact "$resolved_parent"
+                candidate="$REPLY"
             fi
         elif [[ "$resolved_parent" == */ ]]; then
             candidate="$resolved_parent$base"
@@ -394,7 +408,7 @@ resolve_absolute_path() {
         if [[ -d "$candidate" ]]; then
             (cd "$candidate" && filesystem_pwd)
         else
-            echo "$candidate"
+            printf '%s\n' "$candidate"
         fi
     fi
 }
@@ -404,6 +418,21 @@ is_absolute_path() {
     local path="$1"
     [[ "$path" == /* ]] ||
         [[ "$PATH_ENCODING" == windows && "$path" =~ ^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:[/\\] ]]
+}
+
+# Reject a literal newline in a project path (raw operand, or PWD when the
+# operand is relative). Line-oriented history.jsonl and shell path helpers
+# cannot round-trip newlines in project paths safely.
+reject_newline_path() {
+    local label="$1" path="$2"
+    if [[ "$path" == *$'\n'* ]]; then
+        log_error "$label cannot contain a newline character"
+        exit 1
+    fi
+    if [[ -n "$path" ]] && ! is_absolute_path "$path" && [[ "$PWD" == *$'\n'* ]]; then
+        log_error "$label resolves inside a working directory containing a newline character"
+        exit 1
+    fi
 }
 
 # Serialize a string as the inside of a JSON string literal. Claude Code
@@ -2183,6 +2212,17 @@ parse_args() {
         esac
     done
 
+    # Reject newlines in project path operands before windows_path or
+    # downstream path helpers can strip a trailing newline.
+    [[ -n "$FIX_FROM" ]] && reject_newline_path "--from path" "$FIX_FROM"
+    [[ -n "$FIX_TO" ]] && reject_newline_path "--to path" "$FIX_TO"
+    if [[ "$OPERATION" != "unpack" && -n "${ARG1:-}" ]]; then
+        reject_newline_path "Project path" "$ARG1"
+    fi
+    if [[ ( "$OPERATION" == "move" || "$OPERATION" == "unpack" || "$OPERATION" == "fix" ) && -n "${ARG2:-}" ]]; then
+        reject_newline_path "Destination path" "$ARG2"
+    fi
+
     if [[ "$PATH_ENCODING" == windows ]]; then
         ARG1=$(windows_path "${ARG1:-}")
         ARG2=$(windows_path "${ARG2:-}")
@@ -2290,6 +2330,8 @@ parse_args() {
 
 # Validate source project exists and resolve paths
 validate_source_project() {
+    reject_newline_path "Source path" "$SOURCE"
+
     # Check if source is a symlink
     if [[ -L "$SOURCE" ]]; then
         log_warn "Source is a symlink. Will use the symlink path, not its target."
@@ -2338,6 +2380,7 @@ validate_source_project() {
 # Validate inputs for move operation
 validate_move() {
     validate_source_project
+    reject_newline_path "Destination path" "$DESTINATION"
 
     # Handle mv-like behavior: if destination is an existing directory, move INTO it
     if [[ -d "$DESTINATION" ]]; then
@@ -2470,9 +2513,15 @@ validate_pack() {
 
     # Generate default archive path if not provided
     if [[ -z "$ARCHIVE_PATH" ]]; then
-        local project_name
+        local project_name cwd
         project_name=$(basename "$SOURCE_ABS")
-        ARCHIVE_PATH="$(pwd)/${project_name}.claudepack"
+        if cwd=$(filesystem_pwd && printf x); then
+            cwd="${cwd%$'\nx'}"
+        else
+            log_error "Failed to determine current working directory"
+            exit 1
+        fi
+        ARCHIVE_PATH="${cwd%/}/${project_name}.claudepack"
     fi
 
     # Ensure archive path has .claudepack extension
@@ -2482,13 +2531,19 @@ validate_pack() {
 
     # Resolve archive path
     local archive_parent
-    archive_parent=$(path_dirname "$ARCHIVE_PATH")
+    parent_dir_exact "$ARCHIVE_PATH"
+    archive_parent="$REPLY"
     if [[ ! -d "$archive_parent" ]]; then
         log_error "Archive parent directory does not exist: $archive_parent"
         echo "Create it first with: mkdir -p \"$archive_parent\""
         exit 1
     fi
-    ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH")
+    if ARCHIVE_PATH=$(resolve_absolute_path "$ARCHIVE_PATH" && printf x); then
+        ARCHIVE_PATH="${ARCHIVE_PATH%$'\nx'}"
+    else
+        log_error "Failed to resolve archive path: $ARCHIVE_PATH"
+        exit 1
+    fi
     log_verbose "Archive path: $ARCHIVE_PATH"
 
     # Check archive doesn't already exist (unless force)
@@ -2562,7 +2617,11 @@ exact_child_path() {
 resolve_physical_path() {
     local p="$1" depth=0 dir base link
     while [[ -L "$p" && $depth -lt 40 ]]; do
-        link=$(readlink "$p") || break
+        if link=$(readlink "$p" && printf x); then
+            link="${link%$'\nx'}"
+        else
+            break
+        fi
         if [[ "$link" == /* ]]; then
             p="$link"
         else
@@ -2578,12 +2637,13 @@ resolve_physical_path() {
     fi
     parent_dir_exact "$p"
     dir="$REPLY"
-    base=$(basename -- "$p")
+    base="${p##*/}"
     if [[ -d "$dir" ]]; then
         if dir=$(cd -P "$dir" 2>/dev/null && pwd -P && printf x); then
             dir="${dir%$'\nx'}"
         else
-            dir=$(get_absolute_path "$dir")
+            dir=$(get_absolute_path "$dir" && printf x)
+            dir="${dir%$'\nx'}"
         fi
         printf '%s/%s\n' "${dir%/}" "$base"
         return 0
@@ -2596,7 +2656,8 @@ resolve_physical_path() {
 archive_inside_target() {
     local archive_abs="$1" archive_phys="$2" target="$3" target_phys
     [[ -e "$target" || -L "$target" ]] || return 1
-    target_phys=$(resolve_physical_path "$target")
+    target_phys=$(resolve_physical_path "$target" && printf x)
+    target_phys="${target_phys%$'\nx'}"
     path_is_or_under "$archive_abs" "$target" || \
         path_is_or_under "$archive_phys" "$target" || \
         path_is_or_under "$archive_abs" "$target_phys" || \
@@ -2732,18 +2793,22 @@ dir_is_case_insensitive() {
         return $result
     fi
     cur="$dir"
+    while [[ "$cur" == */ && "$cur" != "/" && "$cur" != [ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]:/ ]]; do
+        cur="${cur%/}"
+    done
     while [[ ! -d "$cur" ]]; do
         parent_dir_exact "$cur"
         parent="$REPLY"
         [[ -n "$parent" && "$parent" != "$cur" ]] || return 1
         cur="$parent"
     done
-    for entry in "$cur"/* "$cur"/.[!.]*; do
+    for entry in "$cur"/* "$cur"/.[!.]* "$cur"/..?*; do
         [[ -e "$entry" && ! -L "$entry" ]] || continue
         name="${entry##*/}"
-        [[ "$name" == *[A-Za-z]* ]] || continue
-        toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
-        if [[ -e "$cur/$toggled" && ! -L "$cur/$toggled" && "$entry" -ef "$cur/$toggled" ]]; then
+        [[ "$name" == *[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]* ]] || continue
+        toggled=$(printf '%s:' "$name" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
+        toggled="${toggled%:}"
+        if [[ -e "${cur%/}/$toggled" && ! -L "${cur%/}/$toggled" && "$entry" -ef "${cur%/}/$toggled" ]]; then
             if exact_child_path "$cur" "$toggled" >/dev/null; then
                 continue
             fi
@@ -2754,8 +2819,9 @@ dir_is_case_insensitive() {
     name="${cur##*/}"
     parent_dir_exact "$cur"
     parent="$REPLY"
-    if [[ -n "$name" && "$name" == *[A-Za-z]* && ! -L "$cur" && "$parent" != "$cur" ]]; then
-        toggled=$(printf '%s' "$name" | LC_ALL=C tr 'A-Za-z' 'a-zA-Z')
+    if [[ -n "$name" && "$name" == *[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]* && ! -L "$cur" && "$parent" != "$cur" ]]; then
+        toggled=$(printf '%s:' "$name" | LC_ALL=C tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ')
+        toggled="${toggled%:}"
         if [[ -e "${parent%/}/$toggled" && ! -L "${parent%/}/$toggled" && "$cur" -ef "${parent%/}/$toggled" ]]; then
             if exact_child_path "$parent" "$toggled" >/dev/null; then
                 return 1
@@ -3080,6 +3146,8 @@ prepare_unpack_snapshot() {
 
 # Validate inputs for unpack operation
 validate_unpack() {
+    reject_newline_path "Destination path" "$DESTINATION"
+
     # Validate archive exists and is readable
     if [[ ! -f "$ARCHIVE_PATH" ]]; then
         log_error "Archive file does not exist: $ARCHIVE_PATH"
@@ -3091,7 +3159,8 @@ validate_unpack() {
 
     # Resolve destination path (defer mkdir -p for --parents until execution)
     local dest_parent
-    dest_parent=$(path_dirname "$DESTINATION")
+    parent_dir_exact "$DESTINATION"
+    dest_parent="$REPLY"
     if [[ ! -d "$dest_parent" ]]; then
         if [[ "$PARENTS" == true ]]; then
             NEED_CREATE_PARENTS=true
@@ -3140,8 +3209,10 @@ validate_unpack() {
     # extraction directory survives outside the deleted targets are accepted.
     local archive_abs archive_phys temp_abs temp_phys
     if [[ "$FORCE" == true ]]; then
-        archive_abs=$(get_absolute_path "$ARCHIVE_PATH")
-        archive_phys=$(resolve_physical_path "$ARCHIVE_PATH")
+        archive_abs=$(get_absolute_path "$ARCHIVE_PATH" && printf x)
+        archive_abs="${archive_abs%$'\nx'}"
+        archive_phys=$(resolve_physical_path "$ARCHIVE_PATH" && printf x)
+        archive_phys="${archive_phys%$'\nx'}"
         if archive_inside_target "$archive_abs" "$archive_phys" "$DEST_ABS" || \
             { unpack_will_replace_sessions && archive_inside_target "$archive_abs" "$archive_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
             log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
@@ -3166,6 +3237,9 @@ validate_info() {
 
 # Validate inputs for fix operation
 validate_fix() {
+    [[ -n "$FIX_FROM" ]] && reject_newline_path "--from path" "$FIX_FROM"
+    [[ -n "$FIX_TO" ]] && reject_newline_path "--to path" "$FIX_TO"
+
     # --fix with --from/--to: validate both exist/don't exist
     if [[ -n "$FIX_FROM" && -n "$FIX_TO" ]]; then
         # --from path should NOT exist (project was moved away)
@@ -3863,7 +3937,7 @@ EOF
     log_info "Creating archive..."
     # Remove existing archive if force flag is set
     if [[ -e "$ARCHIVE_PATH" && "$FORCE" == true ]]; then
-        rm -f "$ARCHIVE_PATH"
+        rm -f -- "$ARCHIVE_PATH"
     fi
     local members=(manifest.json project sessions history-entries.jsonl)
     if [[ -d "$TEMP_DIR/session-context" ]]; then
@@ -3936,8 +4010,9 @@ execute_unpack() {
 
     # Step 5: Copy project folder to destination (creating parents only now)
     if [[ "$NEED_CREATE_PARENTS" == true ]]; then
-        mkdir -p "$(path_dirname "$DEST_ABS")"
-        log_verbose "Created parent directories: $(path_dirname "$DEST_ABS")"
+        parent_dir_exact "$DEST_ABS"
+        mkdir -p -- "$REPLY"
+        log_verbose "Created parent directories: $REPLY"
     fi
     project_dir=$(exact_child_path "$TEMP_DIR" "project" 2>/dev/null || true)
     if [[ -z "$project_dir" || ! -d "$project_dir" || -L "$project_dir" ]]; then
