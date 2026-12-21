@@ -163,7 +163,11 @@ commits each fix before the next, so rollback covers only the fix in progress.
     deleting a target with `--force` cannot invalidate indirect `TMPDIR`
     paths such as `../scratch` or symlinked intermediate hops;
     `create_transcript_backup_dir` likewise uses `parent_dir_exact` and is
-    pre-created in `execute_unpack` before backup or `--force` deletions), reads `tar -tz` once
+    pre-created in `execute_unpack` before backup or `--force` deletions;
+    `parent_dir_exact` is also used for per-transcript backup parent
+    directories in `rewrite_paths_in_session_jsonls` and for ancestor walks
+    in `path_is_or_under`, `resolve_absolute_path`, `remap_project_path`,
+    `mkdir_tracked_parent` and `dir_is_case_insensitive`), reads `tar -tz` once
     and checks `manifest.json`, runs `check_archive_case_collisions`
     reusing that listing (via `unpack_fs_is_case_insensitive` /
     `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
