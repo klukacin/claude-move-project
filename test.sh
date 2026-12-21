@@ -6416,7 +6416,10 @@ test_context_unpack_escaped_newline_pair_does_not_mask_collision() {
     stage_minimal_archive "$st" "$old"
     printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
     echo abc > "$st/sessions/"$'escaped\n'
-    echo xyz > "$st/sessions/"'escaped\n'
+    if ! echo xyz > "$st/sessions/"'escaped\n' 2>/dev/null; then
+        log_skip "Filesystem forbids backslash in filenames"
+        return 0
+    fi
     mkdir -p "$st/sessions/$CTX_A/subagents"
     printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
     write_manifest "$st" "$old"
@@ -6610,6 +6613,29 @@ test_context_unpack_force_refuses_tmpdir_inside_targets() {
     done
 }
 
+run_clamp_without_perl() {
+    local safe_bin="$1"
+    shift
+    if [[ "$MSYS_HOST" == true ]]; then
+        "$BASH" -c '
+            script="$1"
+            shift
+            command() {
+                if [[ "${1:-}" == -v && "${2:-}" == perl ]]; then
+                    return 1
+                fi
+                builtin command "$@"
+            }
+            perl() { return 127; }
+            source "$script"
+            trap cleanup EXIT
+            main "$@"
+        ' _ "$SCRIPT" "$@"
+    else
+        PATH="$safe_bin" "$BASH" "$SCRIPT" "$@"
+    fi
+}
+
 # QA v8 P3: without perl (raw tar header reader), a case-insensitive FS must
 # refuse archives with non-ASCII or escaped paths outside project/ before writes.
 test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
@@ -6620,17 +6646,19 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
     nfd=$(printf 'e\314\201')
 
     reset_unpack_fixture
-    rm -rf "$safe_bin"
-    mkdir -p "$safe_bin"
-    for tool in bash sh tar gzip sed awk grep cat cp mv rm mkdir rmdir mktemp find wc tr cut paste comm sort head tail basename dirname readlink du ls date ln chmod env stat touch xargs sleep uname cygpath; do
-        bin_path=$(command -v "$tool" 2>/dev/null || true)
-        if [[ -n "$bin_path" && "$bin_path" == /* ]]; then
-            if ! ln -s "$bin_path" "$safe_bin/$tool" 2>/dev/null; then
-                printf '#!%s\nexec "%s" "$@"\n' "$BASH" "$bin_path" > "$safe_bin/$tool"
-                chmod +x "$safe_bin/$tool"
+    if [[ "$MSYS_HOST" != true ]]; then
+        rm -rf "$safe_bin"
+        mkdir -p "$safe_bin"
+        for tool in bash sh tar gzip sed awk grep cat cp mv rm mkdir rmdir mktemp find wc tr cut paste comm sort head tail basename dirname readlink du ls date ln chmod env stat touch xargs sleep uname cygpath; do
+            bin_path=$(command -v "$tool" 2>/dev/null || true)
+            if [[ -n "$bin_path" && "$bin_path" == /* ]]; then
+                if ! ln -s "$bin_path" "$safe_bin/$tool" 2>/dev/null; then
+                    printf '#!%s\nexec "%s" "$@"\n' "$BASH" "$bin_path" > "$safe_bin/$tool"
+                    chmod +x "$safe_bin/$tool"
+                fi
             fi
-        fi
-    done
+        done
+    fi
 
     stage_minimal_archive "$st" "$old"
     printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
@@ -6654,7 +6682,7 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
         before=$(snapshot_tree "$TEST_DIR")
         for mode in --dry-run -f; do
             status=0
-            output=$(PATH="$safe_bin" "$BASH" "$SCRIPT" --unpack "$pax_arc" "$new" -p "$mode" 2>&1) || status=$?
+            output=$(run_clamp_without_perl "$safe_bin" --unpack "$pax_arc" "$new" -p "$mode" 2>&1) || status=$?
             if [[ "$status" -ne 1 ]]; then
                 printf '%s\n' "$output"
                 echo "  Assertion failed: [no-perl pax $mode] expected exit 1 on APFS, got $status"
@@ -6666,11 +6694,11 @@ test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
             assert_not_exists "$TEST_DIR/work/deep" \
                 "[no-perl pax $mode] --parents must not create parents on refusal" || return 1
         done
-        output=$(PATH="$safe_bin" "$BASH" "$SCRIPT" --unpack "$ascii_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        output=$(run_clamp_without_perl "$safe_bin" --unpack "$ascii_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" plain \
             "[no-perl ascii] Plain ASCII archive should still unpack without perl" || return 1
     else
-        output=$(PATH="$safe_bin" "$BASH" "$SCRIPT" --unpack "$pax_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        output=$(run_clamp_without_perl "$safe_bin" --unpack "$pax_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
             "[no-perl linux] Should restore NFC file" || return 1
         assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
