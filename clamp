@@ -2572,7 +2572,7 @@ archive_raw_member_paths() {
         use warnings;
         binmode(STDIN);
         binmode(STDOUT);
-        my ($pax_path, $gnu_name);
+        my ($pax_path, $pax_size, $gnu_name);
         my $read_exact = sub {
             my ($want) = @_;
             my $out = "";
@@ -2627,6 +2627,7 @@ archive_raw_member_paths() {
                         my $rec = substr($data, $sp + 1, $rlen - ($sp - $pos) - 1);
                         $rec =~ s/\n\z//;
                         if ($rec =~ /^path=(.*)\z/s) { $pax_path = $1; }
+                        elsif ($rec =~ /^size=(\d+)\z/) { $pax_size = int($1); }
                         $pos += $rlen;
                     }
                 } else {
@@ -2640,17 +2641,20 @@ archive_raw_member_paths() {
                 next;
             }
             my $full = defined($pax_path) ? $pax_path : defined($gnu_name) ? $gnu_name : ($prefix ne "" ? "$prefix/$name" : $name);
-            undef $pax_path; undef $gnu_name;
+            my $eff_size = ($type eq "1" || $type eq "2") ? 0 : (defined($pax_size) ? $pax_size : $size);
+            my $eff_pad = (512 - ($eff_size % 512)) % 512;
+            undef $pax_path; undef $pax_size; undef $gnu_name;
             my $skip = 0;
             my $base = $full; $base =~ s{.*/}{};
-            if ($base =~ /^\._/ && ($type eq "0" || $type eq "\0") && $size >= 4) {
+            if ($base =~ /^\._/ && ($type eq "0" || $type eq "\0") && $eff_size >= 4) {
                 my $sig = $read_exact->(4);
-                $drain->($size - 4 + $pad);
+                $drain->($eff_size - 4 + $eff_pad);
                 $skip = 1 if $sig eq "\x00\x05\x16\x07";
             } else {
-                $drain->($size + $pad);
+                $drain->($eff_size + $eff_pad);
             }
             next if $skip;
+            $full =~ s/\\/\\\\/g;
             $full =~ s/\r/\\r/g;
             $full =~ s/\n/\\n/g;
             print "$full\n";
@@ -2709,6 +2713,46 @@ dir_is_case_insensitive() {
     return 1
 }
 
+# Succeed if either the temporary extraction filesystem or a destination
+# directory ($PROJECTS_DIR / $CLAUDE_DIR) is case-insensitive.
+unpack_fs_is_case_insensitive() {
+    local probe result=1
+    probe=$(mktemp -d)
+    if dir_is_case_insensitive "$probe" probe; then
+        result=0
+    fi
+    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+    if [[ $result -ne 0 ]] && \
+        { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
+        result=0
+    fi
+    return $result
+}
+
+# Count distinct normalized paths and directory prefixes outside project/ in
+# a newline-separated archive listing ($1).
+_count_unique_non_project_paths() {
+    local listing="$1" cr=$'\r'
+    LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
+        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$listing" | \
+        LC_ALL=C awk '
+            $0 == "" || $0 == "." { next }
+            {
+                n = split($0, part, "/")
+                if (n == 0 || part[1] == "project") next
+                pref = ""
+                for (i = 1; i <= n; i++) {
+                    if (part[i] == "") continue
+                    pref = (pref == "") ? part[i] : pref "/" part[i]
+                    if (!(pref in seen)) {
+                        seen[pref] = 1
+                        count++
+                    }
+                }
+            }
+            END { print count + 0 }'
+}
+
 # Refuse, before anything is written, an archive whose sessions/,
 # session-context/ or extra-dirs/ members collide when extracted or copied
 # to a case-insensitive filesystem (a pack made on a case-sensitive one may
@@ -2729,17 +2773,8 @@ check_archive_case_collisions() {
     if [[ $# -ge 2 ]]; then
         have_listing=true
     fi
-    local probe insensitive=false collision p1 p2 cr=$'\r'
-    probe=$(mktemp -d)
-    if dir_is_case_insensitive "$probe" probe; then
-        insensitive=true
-    fi
-    rmdir "$probe" 2>/dev/null || rm -rf "$probe"
-    if [[ "$insensitive" == false ]] && \
-        { dir_is_case_insensitive "$PROJECTS_DIR" || dir_is_case_insensitive "$CLAUDE_DIR"; }; then
-        insensitive=true
-    fi
-    [[ "$insensitive" == true ]] || return 0
+    local collision p1 p2 cr=$'\r'
+    unpack_fs_is_case_insensitive || return 0
 
     if [[ "$have_listing" == false ]]; then
         listing=$(LC_ALL=C archive_tar -tzf "$archive" 2>/dev/null) || listing=""
@@ -2796,7 +2831,8 @@ check_archive_case_collisions() {
 # session IDs and link/special-file refusals.
 prepare_unpack_snapshot() {
     local names types raw_names raw_ok=false pairs="" pairs_ok=false dup_ctx
-    local archive_unique extracted_count project_dir sessions_dir cr=$'\r'
+    local non_ad_names_count raw_count archive_unique archive_unique_names archive_unique_raw
+    local extracted_count project_dir sessions_dir cr=$'\r'
 
     UNPACK_PREPARED=false
     UNPACK_ARCHIVE_IDS=""
@@ -2837,9 +2873,32 @@ prepare_unpack_snapshot() {
     fi
 
     if raw_names=$(archive_raw_member_paths "$UNPACK_SNAPSHOT") && [[ -n "$raw_names" ]]; then
-        raw_ok=true
+        non_ad_names_count=$(LC_ALL=C awk 'length($0) > 0 && !(/(^|\/)\._[^\/]+$/) { c++ } END { print c + 0 }' <<< "$clean_names")
+        raw_count=$(LC_ALL=C awk 'length($0) > 0 { c++ } END { print c + 0 }' <<< "$raw_names")
+        if [[ "$raw_count" -ge "$non_ad_names_count" ]]; then
+            raw_ok=true
+        else
+            raw_names="$names"
+        fi
     else
         raw_names="$names"
+    fi
+
+    # Without complete raw header inspection on a case-insensitive filesystem,
+    # refuse archives with non-ASCII or escaped names outside project/ so
+    # leaf-only PAX Unicode directory prefixes cannot silently merge.
+    if [[ "$raw_ok" == false ]] && unpack_fs_is_case_insensitive; then
+        if LC_ALL=C awk '{
+                p = $0
+                sub(/^(\/|\.\/)+/, "", p)
+                split(p, a, "/")
+                if (a[1] != "" && a[1] != "project" && p ~ /[^ -~]|\\/) f = 1
+            }
+            END { exit !f }' <<< "$clean_names"; then
+            log_error "Cannot verify raw archive member names for Unicode collisions on a case-insensitive filesystem (requires perl and gzip)"
+            log_error "Refusing to unpack: nothing was changed"
+            exit 1
+        fi
     fi
 
     # Catch duplicate regular files (and, when raw header inspection is
@@ -2888,28 +2947,17 @@ prepare_unpack_snapshot() {
         exit 1
     fi
 
-    # Post-extraction pigeonhole check using raw member names (preserving
-    # NFC vs NFD bytes in PAX archives): if two distinct normalized archive
-    # paths outside project/ (or their directory prefixes) collapsed onto one
-    # filesystem entry, fewer entries exist on disk than unique archive paths.
-    archive_unique=$(LC_ALL=C sed -E -e "s/$cr\$//" -e 's|//+|/|g' \
-        -e ':a' -e 's|/\./|/|' -e 'ta' -e 's#^(/|\./)+##' -e 's|/\.$||' -e 's|/$||' <<< "$raw_names" | \
-        LC_ALL=C awk '
-            $0 == "" || $0 == "." { next }
-            {
-                n = split($0, part, "/")
-                if (n == 0 || part[1] == "project") next
-                pref = ""
-                for (i = 1; i <= n; i++) {
-                    if (part[i] == "") continue
-                    pref = (pref == "") ? part[i] : pref "/" part[i]
-                    if (!(pref in seen)) {
-                        seen[pref] = 1
-                        count++
-                    }
-                }
-            }
-            END { print count + 0 }') || archive_unique=0
+    # Post-extraction pigeonhole check keeping both independent lower bounds:
+    # the plain tar -tzf listing and (when complete) the raw header names
+    # preserving NFC vs NFD bytes and reversible backslash/CR/LF escapes.
+    archive_unique_names=$(_count_unique_non_project_paths "$names") || archive_unique_names=0
+    archive_unique="$archive_unique_names"
+    if [[ "$raw_ok" == true ]]; then
+        archive_unique_raw=$(_count_unique_non_project_paths "$raw_names") || archive_unique_raw=0
+        if [[ "$archive_unique_raw" -gt "$archive_unique" ]]; then
+            archive_unique="$archive_unique_raw"
+        fi
+    fi
     extracted_count=$(find "$TEMP_DIR" -mindepth 1 \( -path "$project_dir" -o -path "$project_dir/*" \) -prune -o -print0 | LC_ALL=C tr -cd '\0' | wc -c | tr -d ' ')
     if [[ "$extracted_count" -lt "$archive_unique" ]]; then
         log_error "Archive contains paths that collapse to one entry on this filesystem"
@@ -2989,9 +3037,9 @@ validate_unpack() {
         exit 1
     fi
 
-    # Refuse an archive living (lexically or physically through symlinks)
-    # inside a directory --force would actually delete.
-    local archive_abs archive_phys
+    # Refuse an archive or extraction TEMP_DIR living (lexically or physically
+    # through symlinks) inside a directory --force would actually delete.
+    local archive_abs archive_phys temp_abs temp_phys
     if [[ "$FORCE" == true ]]; then
         archive_abs=$(get_absolute_path "$ARCHIVE_PATH")
         archive_phys=$(resolve_physical_path "$ARCHIVE_PATH")
@@ -2999,6 +3047,14 @@ validate_unpack() {
             { unpack_will_replace_sessions && archive_inside_target "$archive_abs" "$archive_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
             log_error "Archive file is inside a directory that --force would remove: $ARCHIVE_PATH"
             log_error "Move the archive out of the target directory before unpacking with --force."
+            exit 1
+        fi
+        temp_abs=$(get_absolute_path "$TEMP_DIR")
+        temp_phys=$(resolve_physical_path "$TEMP_DIR")
+        if archive_inside_target "$temp_abs" "$temp_phys" "$DEST_ABS" || \
+            { unpack_will_replace_sessions && archive_inside_target "$temp_abs" "$temp_phys" "$PROJECTS_DIR/$NEW_ENCODED"; }; then
+            log_error "Temporary extraction directory is inside a directory that --force would remove: $TEMP_DIR"
+            log_error "Set TMPDIR outside the target directory before unpacking with --force."
             exit 1
         fi
     fi

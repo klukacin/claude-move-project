@@ -376,8 +376,9 @@ What each operation does:
   `--dry-run` shows what would be restored: validation copies the archive to
   a private snapshot, checks that an exact `project/` directory exists,
   classifies and extracts it once, and reuses that exact snapshot and
-  classification through confirmation and restore. An archive located
-  (directly or through a symlink) inside a destination or session directory
+  classification through confirmation and restore. An archive or temporary
+  extraction directory (`TMPDIR`) located (directly or through a symlink)
+  inside a destination or session directory
   that `--force` will actually remove is refused before anything is deleted;
   an archive inside an untouched session folder (when the archive's
   `sessions/` is empty) is left alone. If
@@ -406,7 +407,10 @@ and its `--dry-run` refuse such an archive before any write (even before
 `session-context/` or `extra-dirs/` paths; Unicode collisions (such as
 U+017F `ſ` aliases or NFC vs NFD names in `sessions/`, `session-context/`
 or `extra-dirs/`, including PAX archives and directory prefixes) are
-likewise refused before any write, and exact directory entry lookups ignore
+likewise refused before any write (on a case-insensitive filesystem, archives
+with non-ASCII or backslash-escaped paths outside `project/` require `perl`
+and `gzip` to verify raw member names, and are refused if either is absent),
+and exact directory entry lookups ignore
 aliases of canonical folders. On a case-sensitive
 filesystem all distinct names are restored (multiply hard-linked pairs
 such as `a` and `A` in one directory do not count as case-insensitive).

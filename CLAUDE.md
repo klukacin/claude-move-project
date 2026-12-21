@@ -150,26 +150,29 @@ commits each fix before the next, so rollback covers only the fix in progress.
   already drops entries that contain a symlink. `--unpack`:
   - `validate_unpack` calls `prepare_unpack_snapshot` before any write
     (and defers `--parents` `mkdir -p` until `execute_unpack`, also
-    refusing an archive located lexically or physically through symlinks
-    inside a `--force` destination or a session folder that
-    `unpack_will_replace_sessions` confirms will be replaced).
+    refusing an archive or extracted `TEMP_DIR` located lexically or
+    physically through symlinks inside a `--force` destination or a session
+    folder that `unpack_will_replace_sessions` confirms will be replaced).
     It copies `ARCHIVE_PATH` to a private snapshot, reads `tar -tz` once
     and checks `manifest.json`, runs `check_archive_case_collisions`
-    reusing that listing (when the extraction or destination filesystem is
-    case-insensitive, per `dir_is_case_insensitive`, which skips ambiguous
-    hard-link pairs present in `readdir`; canonical lowercase root and
-    known context subdirectory names are pre-seeded), reads `tar -tvz` once
-    for paired classification, rejects duplicate regular records under
+    reusing that listing (via `unpack_fs_is_case_insensitive` /
+    `dir_is_case_insensitive`, which skips ambiguous hard-link pairs
+    present in `readdir`; canonical lowercase root and known context
+    subdirectory names are pre-seeded), reads `tar -tvz` once for paired
+    classification, rejects duplicate regular records under
     `session-context/`, `extra-dirs/`, nested `sessions/` paths or
     non-ASCII `sessions/` names (and duplicate directory records if raw
     header parsing is unavailable), extracts once into `TEMP_DIR`,
     requires an exact real `project/` directory before any destructive
-    step, checks raw tar member paths (`archive_raw_member_paths`, avoiding
-    `bsdtar` NFD normalization of PAX `path=` records while skipping
-    AppleDouble `._*` headers) so extracted entries outside `project/`
-    never collapse below the unique normalized archive count (catching
-    APFS Unicode aliases such as U+017F `ſ` and USTAR/GNU/PAX NFC vs NFD
-    collisions across files and directory prefixes), caches
+    step, checks raw tar member paths (`archive_raw_member_paths`, honoring
+    PAX `size=` overrides, escaping `\`, CR and LF reversibly, avoiding
+    `bsdtar` NFD normalization of PAX `path=` records, skipping AppleDouble
+    `._*` headers and checking completeness against non-AppleDouble
+    `tar -tz` records; without complete raw inspection on a
+    case-insensitive filesystem, non-ASCII or backslash-escaped paths
+    outside `project/` are refused) using the greater of the plain-listing
+    and raw unique normalized counts (`_count_unique_non_project_paths`) so
+    extracted entries outside `project/` never collapse below it, caches
     `UNPACK_ARCHIVE_IDS` and `UNPACK_UNSAFE_CONTEXT`, and removes the
     snapshot.
   - `show_preview_unpack` and `execute_unpack` reuse `TEMP_DIR`,

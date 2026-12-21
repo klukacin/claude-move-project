@@ -5339,6 +5339,277 @@ test_context_unpack_force_empty_sessions_keeps_session_folder_archive() {
     assert_eq "$(cat "$sentinel" 2>/dev/null)" "$sent_before" "Sentinel inside untouched session folder must survive intact" || return 1
 }
 
+# QA v8 P2-1: two distinct filenames ("escaped<LF>" and literal "escaped\n")
+# must not collapse during raw-name escaping and offset a lost APFS collision.
+test_context_unpack_escaped_newline_pair_does_not_mask_collision() {
+    local long_s old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" output before status mode new_enc
+    long_s=$(printf '\305\277')
+    new_enc=$(encode_path "$new")
+
+    reset_unpack_fixture
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    echo abc > "$st/sessions/"$'escaped\n'
+    echo xyz > "$st/sessions/"'escaped\n'
+    mkdir -p "$st/sessions/$CTX_A/subagents"
+    printf '{"one":1}\n' > "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl) || return 1
+    rm -f "$st/sessions/$CTX_A/subagents/agent-s.jsonl"
+    printf '{"two":2}\n' > "$st/sessions/$CTX_A/subagents/agent-${long_s}.jsonl"
+    (cd "$st" && tar --format=pax -rf ../fixture.tar "sessions/$CTX_A/subagents/agent-${long_s}.jsonl") || return 1
+    finish_fixture_archive || return 1
+
+    if fs_is_case_insensitive; then
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [escaped-nl $mode] expected exit 1 on APFS, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                "[escaped-nl $mode] Refusal should report nothing changed" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[escaped-nl $mode] Refused unpack must leave everything intact" || return 1
+            assert_not_exists "$TEST_DIR/work/deep" \
+                "[escaped-nl $mode] --parents must not create parents on refusal" || return 1
+        done
+    else
+        output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-s.jsonl" 2>/dev/null)" '{"one":1}' \
+            "Linux should restore agent-s.jsonl" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-${long_s}.jsonl" 2>/dev/null)" '{"two":2}' \
+            "Linux should restore agent-long-s.jsonl" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/"$'escaped\n' 2>/dev/null)" abc \
+            "Linux should restore LF-ending filename" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/"'escaped\n' 2>/dev/null)" xyz \
+            "Linux should restore literal backslash-n filename" || return 1
+    fi
+}
+
+# QA v8 P2-2: a PAX size= override with legacy header size 0 and zero-filled
+# payload before colliding members must not stop raw header inspection early.
+test_context_unpack_pax_size_override_does_not_truncate_raw_check() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored"
+    local archive="$TEST_DIR/fixture.claudepack" variant output before status mode new_enc size_len
+    local long_s nfc nfd
+    command -v perl >/dev/null 2>&1 || { log_skip "perl unavailable"; return 0; }
+    long_s=$(printf '\305\277')
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+    new_enc=$(encode_path "$new")
+
+    for variant in nested-sessions leaf-only-prefixes; do
+        reset_unpack_fixture
+        mkdir -p "$TEST_DIR/work"
+        perl -e '
+            use strict;
+            use warnings;
+            binmode(STDOUT);
+            my ($orig, $aid, $variant) = @ARGV;
+            sub hdr {
+                my ($name, $size, $type) = @_;
+                my $h = "\0" x 512;
+                substr($h, 0, length($name)) = $name;
+                substr($h, 100, 8) = sprintf("%07o\0", $type eq "5" ? 0755 : 0644);
+                substr($h, 108, 8) = sprintf("%07o\0", 0);
+                substr($h, 116, 8) = sprintf("%07o\0", 0);
+                substr($h, 124, 12) = sprintf("%011o\0", $size);
+                substr($h, 136, 12) = sprintf("%011o\0", 1700000000);
+                substr($h, 148, 8) = "        ";
+                substr($h, 156, 1) = $type;
+                substr($h, 257, 6) = "ustar\0";
+                substr($h, 263, 2) = "00";
+                my $sum = 0;
+                $sum += ord($_) for split //, $h;
+                substr($h, 148, 8) = sprintf("%06o\0 ", $sum);
+                return $h;
+            }
+            sub emit {
+                my ($name, $data, $type) = @_;
+                $type = "0" unless defined $type;
+                $data = "" unless defined $data;
+                my $pad = (512 - (length($data) % 512)) % 512;
+                print hdr($name, length($data), $type), $data, ("\0" x $pad);
+            }
+            sub emit_pax {
+                my ($hdr_name, $kv, $legacy_size, $data) = @_;
+                my $pax = "";
+                for my $pair (@$kv) {
+                    my $rec = "$pair\n";
+                    my $len = length($rec) + 2;
+                    while (length("$len $rec") != $len) { $len = length("$len $rec"); }
+                    $pax .= "$len $rec";
+                }
+                emit("PaxHeaders.0/item", $pax, "x");
+                my $pad = (512 - (length($data) % 512)) % 512;
+                print hdr($hdr_name, $legacy_size, "0"), $data, ("\0" x $pad);
+            }
+            my $manifest = "{\"version\":\"1.4.2\",\"original_path\":\"$orig\",\"encoded_path\":\"-orig\",\"pack_date\":\"2026\",\"project_name\":\"orig\"}\n";
+            emit("manifest.json", $manifest);
+            emit("project/", "", "5");
+            emit("project/marker", "ok\n");
+            emit_pax("project/size", ["size=800"], 0, ("\0" x 800));
+            emit("history-entries.jsonl", "");
+            emit("sessions/$aid.jsonl", "{\"lower\":true}\n");
+            if ($variant eq "nested-sessions") {
+                emit_pax("sessions/$aid/subagents/agent-s.jsonl", ["path=sessions/$aid/subagents/agent-s.jsonl"], 10, "{\"one\":1}\n");
+                emit_pax("sessions/$aid/subagents/agent-x.jsonl", ["path=sessions/$aid/subagents/agent-\xc5\xbf.jsonl"], 10, "{\"two\":2}\n");
+            } else {
+                emit_pax("session-context/file-history/$aid/n1/a", ["path=session-context/file-history/$aid/\xc3\xa9/a"], 4, "one\n");
+                emit_pax("session-context/file-history/$aid/n2/b", ["path=session-context/file-history/$aid/e\xcc\x81/b"], 4, "two\n");
+            }
+            print "\0" x 1024;
+        ' "$old" "$CTX_A" "$variant" | gzip -c > "$archive" || return 1
+
+        if fs_is_case_insensitive; then
+            before=$(snapshot_tree "$TEST_DIR")
+            for mode in --dry-run -f; do
+                status=0
+                output=$("$SCRIPT" --unpack "$archive" "$new" -p "$mode" 2>&1) || status=$?
+                if [[ "$status" -ne 1 ]]; then
+                    printf '%s\n' "$output"
+                    echo "  Assertion failed: [pax-size $variant $mode] expected exit 1 on APFS, got $status"
+                    return 1
+                fi
+                assert_output_has "$output" "Refusing to unpack: nothing was changed" \
+                    "[pax-size $variant $mode] Refusal should report nothing changed" || return 1
+                assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                    "[pax-size $variant $mode] Refused unpack must leave everything intact" || return 1
+                assert_not_exists "$TEST_DIR/work/deep" \
+                    "[pax-size $variant $mode] --parents must not create parents on refusal" || return 1
+            done
+        else
+            output=$("$SCRIPT" --unpack "$archive" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+            size_len=$(wc -c < "$new/size" | tr -d ' ')
+            assert_eq "$size_len" 800 "[pax-size $variant] 800-byte project/size should be restored" || return 1
+            if [[ "$variant" == nested-sessions ]]; then
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-s.jsonl" 2>/dev/null)" '{"one":1}' \
+                    "[pax-size $variant] Linux should restore agent-s.jsonl" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/projects/$new_enc/$CTX_A/subagents/agent-${long_s}.jsonl" 2>/dev/null)" '{"two":2}' \
+                    "[pax-size $variant] Linux should restore agent-long-s.jsonl" || return 1
+            else
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
+                    "[pax-size $variant] Linux should restore NFC file" || return 1
+                assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
+                    "[pax-size $variant] Linux should restore NFD file" || return 1
+            fi
+        fi
+    done
+}
+
+# QA v8 P2-3: --force must refuse when TMPDIR places the extracted TEMP_DIR
+# inside the destination or a replaced session folder.
+test_context_unpack_force_refuses_tmpdir_inside_targets() {
+    local old="$TEST_DIR/work/orig" new="$TEST_DIR/work/new" st="$TEST_DIR/stage"
+    local archive="$TEST_DIR/fixture.claudepack" new_enc variant scratch probe before mode status output
+    new_enc=$(encode_path "$new")
+
+    for variant in dest-tmp session-tmp; do
+        reset_unpack_fixture
+        mkdir -p "$new/scratch" "$MOCK_CLAUDE_DIR/projects/$new_enc/scratch"
+        echo keep-dest > "$new/keep.txt"
+        echo keep-sess > "$MOCK_CLAUDE_DIR/projects/$new_enc/keep.txt"
+        stage_minimal_archive "$st" "$old"
+        printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+        echo ok > "$st/project/ok.txt"
+        write_archive "$st" "$archive" "$old"
+        if [[ "$variant" == dest-tmp ]]; then
+            scratch="$new/scratch"
+        else
+            scratch="$MOCK_CLAUDE_DIR/projects/$new_enc/scratch"
+        fi
+        probe=$(TMPDIR="$scratch" mktemp -d)
+        rmdir "$probe" 2>/dev/null || rm -rf "$probe"
+        if [[ "$probe" != "$scratch"/* ]]; then
+            log_skip "Platform mktemp ignored TMPDIR override"
+            return 0
+        fi
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$(TMPDIR="$scratch" "$SCRIPT" --unpack "$archive" "$new" -f "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [$variant $mode] expected exit 1, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "TMPDIR" "[$variant $mode] Refusal should mention TMPDIR" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[$variant $mode] Refused unpack must leave targets and sentinels intact" || return 1
+        done
+    done
+}
+
+# QA v8 P3: without perl (raw tar header reader), a case-insensitive FS must
+# refuse archives with non-ASCII or escaped paths outside project/ before writes.
+test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs() {
+    local nfc nfd old="$TEST_DIR/work/orig" new="$TEST_DIR/work/deep/er/restored" st="$TEST_DIR/stage"
+    local pax_arc="$TEST_DIR/pax.claudepack" ascii_arc="$TEST_DIR/ascii.claudepack"
+    local safe_bin="$TEST_DIR/no-perl-bin" tool bin_path before mode status output
+    nfc=$(printf '\303\251')
+    nfd=$(printf 'e\314\201')
+
+    reset_unpack_fixture
+    rm -rf "$safe_bin"
+    mkdir -p "$safe_bin"
+    for tool in bash sh tar gzip sed awk grep cat cp mv rm mkdir rmdir mktemp find wc tr cut paste comm sort head tail basename dirname readlink du ls date ln chmod env stat touch xargs sleep uname; do
+        bin_path=$(command -v "$tool" 2>/dev/null || true)
+        if [[ -n "$bin_path" && "$bin_path" == /* ]]; then
+            ln -s "$bin_path" "$safe_bin/$tool" 2>/dev/null || true
+        fi
+    done
+
+    stage_minimal_archive "$st" "$old"
+    printf '{"lower":true}\n' > "$st/sessions/$CTX_A.jsonl"
+    mkdir -p "$st/session-context/file-history/$CTX_A/$nfc"
+    echo one > "$st/session-context/file-history/$CTX_A/$nfc/a"
+    write_manifest "$st" "$old"
+    (cd "$st" && tar --format=pax -cf ../fixture.tar manifest.json project sessions history-entries.jsonl "session-context/file-history/$CTX_A/$nfc/a") || return 1
+    rm -rf "$st/session-context/file-history/$CTX_A/$nfc"
+    mkdir -p "$st/session-context/file-history/$CTX_A/$nfd"
+    echo two > "$st/session-context/file-history/$CTX_A/$nfd/b"
+    (cd "$st" && tar --format=pax -rf ../fixture.tar "session-context/file-history/$CTX_A/$nfd/b") || return 1
+    gzip -c "$TEST_DIR/fixture.tar" > "$pax_arc" || return 1
+    rm -f "$TEST_DIR/fixture.tar"
+
+    rm -rf "$st/session-context"
+    mkdir -p "$st/session-context/debug"
+    echo plain > "$st/session-context/debug/$CTX_A.txt"
+    write_archive "$st" "$ascii_arc" "$old"
+
+    if fs_is_case_insensitive; then
+        before=$(snapshot_tree "$TEST_DIR")
+        for mode in --dry-run -f; do
+            status=0
+            output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$pax_arc" "$new" -p "$mode" 2>&1) || status=$?
+            if [[ "$status" -ne 1 ]]; then
+                printf '%s\n' "$output"
+                echo "  Assertion failed: [no-perl pax $mode] expected exit 1 on APFS, got $status"
+                return 1
+            fi
+            assert_output_has "$output" "perl" "[no-perl pax $mode] Diagnostic should mention perl" || return 1
+            assert_same_snapshot "$before" "$(snapshot_tree "$TEST_DIR")" \
+                "[no-perl pax $mode] Refused unpack must leave everything intact" || return 1
+            assert_not_exists "$TEST_DIR/work/deep" \
+                "[no-perl pax $mode] --parents must not create parents on refusal" || return 1
+        done
+        output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$ascii_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/debug/$CTX_A.txt" 2>/dev/null)" plain \
+            "[no-perl ascii] Plain ASCII archive should still unpack without perl" || return 1
+    else
+        output=$(PATH="$safe_bin" "$safe_bin/bash" "$SCRIPT" --unpack "$pax_arc" "$new" -p -f 2>&1) || { printf '%s\n' "$output"; return 1; }
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfc/a" 2>/dev/null)" one \
+            "[no-perl linux] Should restore NFC file" || return 1
+        assert_eq "$(cat "$MOCK_CLAUDE_DIR/file-history/$CTX_A/$nfd/b" 2>/dev/null)" two \
+            "[no-perl linux] Should restore NFD file" || return 1
+    fi
+}
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -5564,6 +5835,11 @@ main() {
         test_context_unpack_pax_nested_sessions_and_dir_prefix_collisions
         test_context_unpack_missing_or_capitalized_project_root
         test_context_unpack_force_empty_sessions_keeps_session_folder_archive
+        # QA v8 regressions (issue #5)
+        test_context_unpack_escaped_newline_pair_does_not_mask_collision
+        test_context_unpack_pax_size_override_does_not_truncate_raw_check
+        test_context_unpack_force_refuses_tmpdir_inside_targets
+        test_context_unpack_missing_perl_refuses_non_ascii_on_case_insensitive_fs
     )
 
     # Run specific test or all tests
