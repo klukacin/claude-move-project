@@ -147,19 +147,36 @@ commits each fix before the next, so rollback covers only the fix in progress.
 - `--remove` (`plan_remove_context`) skips sessions referenced by another
   history folder (`session_id_shared`, every direct child including `..*`).
   `--pack` stores `session-context/` and `extra-dirs/`, and `validate_pack`
-  already drops entries that contain a symlink; `--unpack`
-  (`restore_archived_context`) refuses symlinked or non-directory top-level
-  members, restores only known entries of archived sessions (preview and
-  restore both take regular transcripts from `archive_session_ids`, which
-  pairs each exact name of `LC_ALL=C tar -tz` line for line with the type
-  (first mode character) of `tar -tvz`, never parsing owner, date or link
-  columns, fails closed on a line-count or mode mismatch, and drops IDs
-  with any non-regular record of that name (after normalizing `./`, `//`,
-  `/./` and a trailing `/`); the restore also
-  intersects them with the extracted regular files from `session_ids_in`),
-  refuses symlinks, keeps
-  existing entries and records created ones in `UNPACK_CREATED` and created
-  context parents in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
+  already drops entries that contain a symlink. `--unpack`:
+  - `validate_unpack` runs `check_archive_case_collisions` before
+    `--parents` creates anything: when the extraction filesystem (a
+    `mktemp -d` probe) or the destination (`dir_is_case_insensitive` on
+    `$PROJECTS_DIR`/`$CLAUDE_DIR`, read-only: an existing entry or the
+    directory's own name looked up with its ASCII case toggled, `-ef`) is
+    case-insensitive, one `LC_ALL=C awk` pass over the normalized
+    `tar -tz` names refuses (exit 1, nothing changed) two different
+    spellings of one ASCII-case-folded `sessions/`, `session-context/` or
+    `extra-dirs/` path or directory prefix. Identical spellings pass.
+  - `show_preview_unpack` extracts the whole archive into `TEMP_DIR` (a
+    failed extraction exits 1); a dry run removes it, a real unpack reuses
+    it in `execute_unpack`. Both run `restore_archived_context` on the same
+    tree with the same condition (`session-context` or `extra-dirs`
+    exists), IDs and refusals.
+  - `archive_paired_records` pairs each exact name of `LC_ALL=C tar -tz`
+    line for line with the type (first mode character) of `tar -tvz`,
+    never parsing owner, date or link columns, normalizes `./`, `//`,
+    `/./` and a trailing `/`, and fails on a line-count or mode mismatch.
+    `archive_session_ids` keeps regular `sessions/<id>.jsonl` records
+    without any non-regular record of that name (none on failure); the
+    preview and the restore intersect them with the extracted regular
+    files from `session_ids_in`. `archive_unsafe_context_entries` lists
+    the context entries (up to three path components) with a record that
+    is neither regular nor a directory (both trees on failure).
+  - `restore_archived_context` refuses symlinked or non-directory top-level
+    members, restores only known entries of archived sessions, refuses
+    symlinks and then the unsafe entries, keeps existing entries and
+    records created ones in `UNPACK_CREATED` and created context parents
+    in `UNPACK_CREATED_PARENTS` (rollback uses `rmdir` only).
 - Global `shell-snapshots/snapshot-*.sh` files and `--prune` are never
   involved. Never touch `~/.claude.json`.
 

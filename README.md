@@ -369,9 +369,12 @@ What each operation does:
   preview already leaves them out of its counts.
 - **`--unpack`**: restores both. Only known directories and entries of
   sessions in the archive are restored; symlinks (including symlinked
-  `session-context/` or `extra-dirs/` members) and symlinked target
-  directories are refused, and an entry that already exists is kept (with a
-  warning), never overwritten. `--dry-run` shows what would be restored. If
+  `session-context/` or `extra-dirs/` members), entries with any other link
+  or special record (a hard link, FIFO or device) inside `session-context/`
+  or `extra-dirs/`, and symlinked target directories are refused, and an
+  entry that already exists is kept (with a warning), never overwritten.
+  `--dry-run` shows what would be restored: the preview extracts the whole
+  archive and checks exactly what the restore copies. If
   the unpack fails later, the restored entries and any context directories
   it created are removed again. Archives made by older clamp versions unpack
   as before.
@@ -384,10 +387,18 @@ Only a regular `<id>.jsonl` file counts as a session: a directory or a
 symlink with that name never claims context. In an archive, a hard link
 record named `sessions/<id>.jsonl` does not count either, in the `--unpack`
 preview and in the restore alike: only a regular member at exactly
-`sessions/<id>.jsonl` counts, and any other record with that same name (a
-duplicate hard link, symlink or directory) drops the session. Members with
-longer names, such as `sessions/<id>.jsonl copy/`, never affect it, nor do
-owner names with spaces.
+`sessions/<id>.jsonl` counts (a leading `./` and repeated or `/./` slashes
+are ignored), and any non-regular record with that same name (a duplicate
+hard link, symlink or directory) drops the session. Members with longer
+names, such as `sessions/<id>.jsonl copy/`, never affect it, nor do owner
+names with spaces. A pack made on a case-sensitive filesystem can hold
+paths that differ only in case, such as `sessions/<id>.jsonl` and
+`sessions/<ID>.jsonl`, or `sessions/` and `Sessions/`. When the extraction
+or the destination filesystem is case-insensitive (macOS APFS), `--unpack`
+and its `--dry-run` refuse such an archive before any write (even before
+`--parents` creates a directory) and name the two colliding `sessions/`,
+`session-context/` or `extra-dirs/` paths; on a case-sensitive filesystem
+both sessions are restored.
 
 The encoded name is lossy, so `/a/proj/api` and `/a/proj-api` share the
 history folder and legacy names `-a-proj-api`. If another live project (an
@@ -409,10 +420,12 @@ nested project `/a/proj/api/service`) to `/a/dest` refuses while
 refuses while the indexed child `/a/proj/api` (without a history folder, so
 it is not migrated) owns it. A destination entry left by exactly the
 destination path (the new root, or a nested project's new path) is merged
-as before. A nested project's path is taken from current evidence (a
-`history.jsonl` entry or an existing directory); an obsolete session `cwd`
-counts only when nothing current is left (after a manual `mv`), and
-evidence that names two different projects is refused.
+as before. When merging into an existing destination legacy entry, a nested
+project's path is taken from current evidence (a `history.jsonl` entry or
+an existing directory); an obsolete session `cwd` counts only when nothing
+current is left (after a manual `mv`), and evidence that names two
+different projects is refused. Without an existing destination entry
+nothing is merged, so this check does not apply.
 - **`--prune`**: only removes orphaned folders in `~/.claude/projects/`; it
   never looks inside the context directories.
 
